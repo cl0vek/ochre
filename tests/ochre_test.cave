@@ -1,0 +1,2637 @@
+// Tests for Ochre. Run from the package directory:
+//
+//     cave test tests/ochre_test.cave --dep ochre=src
+//
+// Every expectation is a byte-for-byte comparison. When one fails, the
+// result and the expectation are printed with ESC shown as `\e` and a line
+// feed as `\n`.
+
+use std::append_str
+use ochre::Color
+use ochre::Style
+use ochre::Align
+use ochre::Border
+use ochre::Overflow
+use ochre::BarChars
+use ochre::Spinner
+use ochre::Table
+use ochre::WrapOptions
+use ochre::ProgressOptions
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn show(text: &[u8]) {
+    var s: bytes = seq_new()
+    for c in text {
+        if c == 27 {
+            append_str(&mut s, "\\e")
+        } else if c == '\n' {
+            append_str(&mut s, "\\n")
+        } else {
+            push(s, c)
+        }
+    }
+    print(&s)
+}
+
+fn same(got: &[u8], want: &str) -> bool {
+    if std::bytes_eq_str(got, want) {
+        return true
+    }
+    print("got / want:")
+    show(got)
+    let w = std::bytes_from_str(want)
+    show(&w)
+    return false
+}
+
+fn b(text: &str) -> bytes {
+    return std::bytes_from_str(text)
+}
+
+// Append the UTF-8 encoding of a code point.
+fn utf8(out: &mut bytes, cp: i32) {
+    if cp < 128 {
+        push(out, cp as u8)
+    } else if cp < 2048 {
+        push(out, (192 + cp / 64) as u8)
+        push(out, (128 + cp % 64) as u8)
+    } else if cp < 65536 {
+        push(out, (224 + cp / 4096) as u8)
+        push(out, (128 + (cp / 64) % 64) as u8)
+        push(out, (128 + cp % 64) as u8)
+    } else {
+        push(out, (240 + cp / 262144) as u8)
+        push(out, (128 + (cp / 4096) % 64) as u8)
+        push(out, (128 + (cp / 64) % 64) as u8)
+        push(out, (128 + cp % 64) as u8)
+    }
+}
+
+fn w(text: &str) -> i32 {
+    let t = b(text)
+    return ochre::width(&t)
+}
+
+fn cw(cp: i32, want: i32) -> bool {
+    // Through the table and through the decoder.
+    if ochre::codepoint_width(cp) != want {
+        print(cp)
+        return false
+    }
+    if cp >= 32 && cp < 1114112 && (cp < 55296 || cp > 57343) {
+        var t: bytes = seq_new()
+        utf8(&mut t, cp)
+        if ochre::width(&t) != want {
+            print(cp)
+            return false
+        }
+    }
+    return true
+}
+
+fn sgr_is(s: Style, want: &str) -> bool {
+    var out: bytes = seq_new()
+    ochre::append_sgr(&mut out, s)
+    return same(&out, want)
+}
+
+fn strip_is(text: &str, want: &str) -> bool {
+    let t = b(text)
+    var out: bytes = seq_new()
+    ochre::strip_ansi(&t, &mut out)
+    return same(&out, want)
+}
+
+fn esc_len(text: &str, at: i32) -> i32 {
+    let t = b(text)
+    return ochre::escape_len(&t, at)
+}
+
+fn trunc_is(text: &str, max: i32, ellipsis: &str, want: &str) -> bool {
+    let t = b(text)
+    let e = b(ellipsis)
+    var out: bytes = seq_new()
+    if !ochre::truncate(&t, max, &e, &mut out) {
+        return false
+    }
+    return same(&out, want)
+}
+
+fn wrap_with(text: &str, opts: WrapOptions, want: &str) -> bool {
+    let t = b(text)
+    var out: bytes = seq_new()
+    if !ochre::wrap(&t, opts, &mut out) {
+        return false
+    }
+    return same(&out, want)
+}
+
+fn wrap_is(text: &str, columns: i32, want: &str) -> bool {
+    return wrap_with(text, ochre::wrap_options(columns), want)
+}
+
+fn pad_is(text: &str, columns: i32, align: Align, want: &str) -> bool {
+    let t = b(text)
+    var out: bytes = seq_new()
+    if !ochre::pad(&t, columns, align, &mut out) {
+        return false
+    }
+    return same(&out, want)
+}
+
+fn fit_is(text: &str, columns: i32, align: Align, want: &str) -> bool {
+    let t = b(text)
+    let e = b("…")
+    var out: bytes = seq_new()
+    if !ochre::fit(&t, columns, align, &e, &mut out) {
+        return false
+    }
+    return same(&out, want)
+}
+
+fn table_is(t: &Table, want: &str) -> bool {
+    var out: bytes = seq_new()
+    if !ochre::render_table(t, &mut out) {
+        return false
+    }
+    return same(&out, want)
+}
+
+// The table most table tests draw: a left column and a right column.
+fn fruit() -> Table {
+    var t = ochre::new_table()
+    ochre::add_column(&mut t, &b("Name"), Align::Left)
+    ochre::add_column(&mut t, &b("Qty"), Align::Right)
+    ochre::add_row(&mut t)
+    ochre::add_cell_str(&mut t, "apple")
+    ochre::add_cell_i64(&mut t, 3)
+    ochre::add_row(&mut t)
+    ochre::add_cell_str(&mut t, "kiwi")
+    ochre::add_cell_i64(&mut t, 12)
+    return t
+}
+
+fn one_column(header: &str, cell: &str) -> Table {
+    var t = ochre::new_table()
+    ochre::add_column(&mut t, &b(header), Align::Left)
+    ochre::add_row(&mut t)
+    ochre::add_cell_str(&mut t, cell)
+    return t
+}
+
+fn widths_are(t: &Table, a: i32, b2: i32) -> bool {
+    var ws: [i32] = seq_new()
+    ochre::table_widths(t, &mut ws)
+    if len(ws) != 2 || ws[0] != a || ws[1] != b2 {
+        for x in ws {
+            print(x)
+        }
+        return false
+    }
+    return true
+}
+
+fn size_is(n: i64, want: &str) -> bool {
+    var out: bytes = seq_new()
+    ochre::append_size(&mut out, n)
+    return same(&out, want)
+}
+
+fn count_is(n: i64, want: &str) -> bool {
+    var out: bytes = seq_new()
+    ochre::append_count(&mut out, n)
+    return same(&out, want)
+}
+
+fn duration_is(ms: i64, want: &str) -> bool {
+    var out: bytes = seq_new()
+    ochre::append_duration(&mut out, ms)
+    return same(&out, want)
+}
+
+fn clock_is(ms: i64, want: &str) -> bool {
+    var out: bytes = seq_new()
+    ochre::append_clock(&mut out, ms)
+    return same(&out, want)
+}
+
+fn rate_is(amount: i64, ms: i64, as_bytes: bool, want: &str) -> bool {
+    var out: bytes = seq_new()
+    ochre::append_rate(&mut out, amount, ms, as_bytes)
+    return same(&out, want)
+}
+
+fn bar_is(done: i64, total: i64, columns: i32, chars: BarChars, want: &str) -> bool {
+    var out: bytes = seq_new()
+    if !ochre::append_bar(&mut out, done, total, columns, chars) {
+        return false
+    }
+    return same(&out, want)
+}
+
+fn unknown_is(tick: i64, columns: i32, chars: BarChars, want: &str) -> bool {
+    var out: bytes = seq_new()
+    if !ochre::append_bar_unknown(&mut out, tick, columns, chars) {
+        return false
+    }
+    return same(&out, want)
+}
+
+fn percent_is(done: i64, total: i64, want: &str) -> bool {
+    var out: bytes = seq_new()
+    ochre::append_percent(&mut out, done, total)
+    return same(&out, want)
+}
+
+fn spinner_is(s: Spinner, index: i64, want: &str) -> bool {
+    var out: bytes = seq_new()
+    ochre::append_spinner(&mut out, s, index)
+    return same(&out, want)
+}
+
+fn progress_is(done: i64, total: i64, ms: i64, opts: ProgressOptions, want: &str) -> bool {
+    var out: bytes = seq_new()
+    if !ochre::append_progress(&mut out, done, total, ms, opts) {
+        return false
+    }
+    return same(&out, want)
+}
+
+fn no_pieces() -> ProgressOptions {
+    var o = ochre::progress_options()
+    o.bar = false
+    o.percent = false
+    o.count = false
+    o.eta = false
+    return o
+}
+
+fn tree_is(depths: &[i32], names: &str, ascii: bool, want: &str) -> bool {
+    // `names` holds the labels separated by `,`; `;` stands for a line feed.
+    var labels: [bytes] = seq_new()
+    var cur: bytes = seq_new()
+    let all = b(names)
+    for c in &all {
+        if *c == ',' {
+            push(labels, cur)
+            cur = seq_new()
+        } else if *c == ';' {
+            push(cur, '\n')
+        } else {
+            push(cur, *c)
+        }
+    }
+    push(labels, cur)
+    var out: bytes = seq_new()
+    if !ochre::tree(depths, &labels, ascii, &mut out) {
+        return false
+    }
+    return same(&out, want)
+}
+
+fn list2(a: &str, b2: &str) -> [bytes] {
+    var v: [bytes] = seq_new()
+    push(v, b(a))
+    push(v, b(b2))
+    return v
+}
+
+fn kv_is(keys: &[bytes], values: &[bytes], sep: &str, max: i32, want: &str) -> bool {
+    var out: bytes = seq_new()
+    if !ochre::key_values(keys, values, &b(sep), max, &mut out) {
+        return false
+    }
+    return same(&out, want)
+}
+
+fn rule_is(columns: i32, title: &str, ascii: bool, want: &str) -> bool {
+    var out: bytes = seq_new()
+    if !ochre::append_rule(&mut out, columns, &b(title), ascii) {
+        return false
+    }
+    return same(&out, want)
+}
+
+fn boxed_is(text: &str, max: i32, ascii: bool, want: &str) -> bool {
+    var out: bytes = seq_new()
+    if !ochre::boxed(&b(text), max, ascii, &mut out) {
+        return false
+    }
+    return same(&out, want)
+}
+
+fn env(text: &str) -> bytes {
+    // `|` stands for the NUL that ends each entry.
+    var out: bytes = seq_new()
+    let t = b(text)
+    for c in &t {
+        if *c == '|' {
+            push(out, 0)
+        } else {
+            push(out, *c)
+        }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Styles
+// ---------------------------------------------------------------------------
+
+fn test_sgr_plain_is_empty() -> bool {
+    return sgr_is(ochre::style(), "")
+}
+
+fn test_sgr_each_attribute() -> bool {
+    return sgr_is(ochre::bold(ochre::style()), "\x1b[1m") &&
+        sgr_is(ochre::dim(ochre::style()), "\x1b[2m") &&
+        sgr_is(ochre::italic(ochre::style()), "\x1b[3m") &&
+        sgr_is(ochre::underline(ochre::style()), "\x1b[4m") &&
+        sgr_is(ochre::inverse(ochre::style()), "\x1b[7m") &&
+        sgr_is(ochre::strike(ochre::style()), "\x1b[9m")
+}
+
+fn test_sgr_attributes_in_fixed_order() -> bool {
+    let s = ochre::bold(ochre::dim(ochre::italic(ochre::underline(ochre::inverse(ochre::strike(ochre::style()))))))
+    return sgr_is(s, "\x1b[1;2;3;4;7;9m")
+}
+
+fn test_sgr_basic_foreground() -> bool {
+    return sgr_is(ochre::fg(ochre::style(), Color::Black), "\x1b[30m") &&
+        sgr_is(ochre::fg(ochre::style(), Color::Red), "\x1b[31m") &&
+        sgr_is(ochre::fg(ochre::style(), Color::Green), "\x1b[32m") &&
+        sgr_is(ochre::fg(ochre::style(), Color::Yellow), "\x1b[33m") &&
+        sgr_is(ochre::fg(ochre::style(), Color::Blue), "\x1b[34m") &&
+        sgr_is(ochre::fg(ochre::style(), Color::Magenta), "\x1b[35m") &&
+        sgr_is(ochre::fg(ochre::style(), Color::Cyan), "\x1b[36m") &&
+        sgr_is(ochre::fg(ochre::style(), Color::White), "\x1b[37m")
+}
+
+fn test_sgr_bright_foreground() -> bool {
+    return sgr_is(ochre::fg(ochre::style(), Color::BrightBlack), "\x1b[90m") &&
+        sgr_is(ochre::fg(ochre::style(), Color::BrightRed), "\x1b[91m") &&
+        sgr_is(ochre::fg(ochre::style(), Color::BrightGreen), "\x1b[92m") &&
+        sgr_is(ochre::fg(ochre::style(), Color::BrightYellow), "\x1b[93m") &&
+        sgr_is(ochre::fg(ochre::style(), Color::BrightBlue), "\x1b[94m") &&
+        sgr_is(ochre::fg(ochre::style(), Color::BrightMagenta), "\x1b[95m") &&
+        sgr_is(ochre::fg(ochre::style(), Color::BrightCyan), "\x1b[96m") &&
+        sgr_is(ochre::fg(ochre::style(), Color::BrightWhite), "\x1b[97m")
+}
+
+fn test_sgr_basic_background() -> bool {
+    return sgr_is(ochre::bg(ochre::style(), Color::Black), "\x1b[40m") &&
+        sgr_is(ochre::bg(ochre::style(), Color::Red), "\x1b[41m") &&
+        sgr_is(ochre::bg(ochre::style(), Color::Blue), "\x1b[44m") &&
+        sgr_is(ochre::bg(ochre::style(), Color::White), "\x1b[47m")
+}
+
+fn test_sgr_bright_background() -> bool {
+    return sgr_is(ochre::bg(ochre::style(), Color::BrightBlack), "\x1b[100m") &&
+        sgr_is(ochre::bg(ochre::style(), Color::BrightGreen), "\x1b[102m") &&
+        sgr_is(ochre::bg(ochre::style(), Color::BrightWhite), "\x1b[107m")
+}
+
+fn test_sgr_indexed() -> bool {
+    return sgr_is(ochre::fg(ochre::style(), Color::Indexed(208)), "\x1b[38;5;208m") &&
+        sgr_is(ochre::bg(ochre::style(), Color::Indexed(17)), "\x1b[48;5;17m") &&
+        sgr_is(ochre::fg(ochre::style(), Color::Indexed(0)), "\x1b[38;5;0m")
+}
+
+fn test_sgr_rgb() -> bool {
+    return sgr_is(ochre::fg(ochre::style(), Color::Rgb(255, 128, 0)), "\x1b[38;2;255;128;0m") &&
+        sgr_is(ochre::bg(ochre::style(), Color::Rgb(0, 0, 0)), "\x1b[48;2;0;0;0m")
+}
+
+fn test_sgr_colour_parts_are_clamped() -> bool {
+    return sgr_is(ochre::fg(ochre::style(), Color::Indexed(300)), "\x1b[38;5;255m") &&
+        sgr_is(ochre::fg(ochre::style(), Color::Indexed(-5)), "\x1b[38;5;0m") &&
+        sgr_is(ochre::fg(ochre::style(), Color::Rgb(-1, 256, 2147483647)), "\x1b[38;2;0;255;255m")
+}
+
+fn test_sgr_attributes_then_foreground_then_background() -> bool {
+    let s = ochre::bg(ochre::fg(ochre::bold(ochre::style()), Color::Red), Color::Black)
+    let u = ochre::underline(ochre::bg(ochre::fg(ochre::style(), Color::Rgb(1, 2, 3)), Color::Indexed(4)))
+    return sgr_is(s, "\x1b[1;31;40m") && sgr_is(u, "\x1b[4;38;2;1;2;3;48;5;4m")
+}
+
+fn test_style_builders_replace_and_repeat() -> bool {
+    let s = ochre::fg(ochre::fg(ochre::bold(ochre::bold(ochre::style())), Color::Red), Color::Green)
+    let back = ochre::fg(s, Color::Default)
+    return sgr_is(s, "\x1b[1;32m") && sgr_is(back, "\x1b[1m")
+}
+
+fn test_is_plain() -> bool {
+    return ochre::is_plain(ochre::style()) &&
+        !ochre::is_plain(ochre::bold(ochre::style())) &&
+        !ochre::is_plain(ochre::fg(ochre::style(), Color::Black)) &&
+        !ochre::is_plain(ochre::bg(ochre::style(), Color::Indexed(0))) &&
+        ochre::is_plain(ochre::fg(ochre::fg(ochre::style(), Color::Red), Color::Default))
+}
+
+fn test_reset() -> bool {
+    var out: bytes = seq_new()
+    ochre::append_reset(&mut out)
+    return same(&out, "\x1b[0m")
+}
+
+fn test_styled_text() -> bool {
+    var out: bytes = seq_new()
+    ochre::append_styled(&mut out, ochre::fg(ochre::bold(ochre::style()), Color::Red), &b("error"))
+    return same(&out, "\x1b[1;31merror\x1b[0m")
+}
+
+fn test_styled_plain_adds_nothing() -> bool {
+    var out: bytes = seq_new()
+    ochre::append_styled(&mut out, ochre::style(), &b("text"))
+    return same(&out, "text")
+}
+
+fn test_styled_empty_text() -> bool {
+    var out: bytes = seq_new()
+    ochre::append_styled(&mut out, ochre::dim(ochre::style()), &b(""))
+    return same(&out, "\x1b[2m\x1b[0m")
+}
+
+fn test_styled_appends_after_existing_bytes() -> bool {
+    var out = b("level: ")
+    ochre::append_styled(&mut out, ochre::fg(ochre::style(), Color::Yellow), &b("warn"))
+    append_str(&mut out, "!")
+    return same(&out, "level: \x1b[33mwarn\x1b[0m!")
+}
+
+fn test_styled_if_switch() -> bool {
+    var on: bytes = seq_new()
+    var off: bytes = seq_new()
+    let s = ochre::fg(ochre::style(), Color::Green)
+    ochre::append_styled_if(&mut on, true, s, &b("ok"))
+    ochre::append_styled_if(&mut off, false, s, &b("ok"))
+    return same(&on, "\x1b[32mok\x1b[0m") && same(&off, "ok")
+}
+
+fn test_link() -> bool {
+    var out: bytes = seq_new()
+    ochre::append_link(&mut out, &b("https://example.com/a?b=c"), &b("docs"))
+    return same(&out, "\x1b]8;;https://example.com/a?b=c\x1b\\docs\x1b]8;;\x1b\\")
+}
+
+fn test_link_url_loses_control_bytes() -> bool {
+    var out: bytes = seq_new()
+    ochre::append_link(&mut out, &b("http://x/\x1b\\\x07\n\x7fy"), &b("t"))
+    return same(&out, "\x1b]8;;http://x/\\y\x1b\\t\x1b]8;;\x1b\\")
+}
+
+fn test_link_empty_url_is_text() -> bool {
+    var out: bytes = seq_new()
+    ochre::append_link(&mut out, &b(""), &b("t"))
+    ochre::append_link(&mut out, &b("\x1b\n"), &b("u"))
+    return same(&out, "tu")
+}
+
+fn test_link_if_switch() -> bool {
+    var on: bytes = seq_new()
+    var off: bytes = seq_new()
+    ochre::append_link_if(&mut on, true, &b("u:1"), &b("t"))
+    ochre::append_link_if(&mut off, false, &b("u:1"), &b("t"))
+    return same(&on, "\x1b]8;;u:1\x1b\\t\x1b]8;;\x1b\\") && same(&off, "t")
+}
+
+fn test_styled_text_has_text_width() -> bool {
+    var out: bytes = seq_new()
+    ochre::append_styled(&mut out, ochre::bg(ochre::bold(ochre::style()), Color::Rgb(9, 9, 9)), &b("abc"))
+    ochre::append_link(&mut out, &b("https://example.com"), &b("de"))
+    return ochre::width(&out) == 5
+}
+
+// ---------------------------------------------------------------------------
+// Escape sequences
+// ---------------------------------------------------------------------------
+
+fn test_escape_len_not_an_escape() -> bool {
+    return esc_len("abc", 0) == 0 && esc_len("", 0) == 0 && esc_len("a\x1b[m", 0) == 0
+}
+
+fn test_escape_len_out_of_range() -> bool {
+    return esc_len("\x1b[m", -1) == 0 && esc_len("\x1b[m", 3) == 0 && esc_len("\x1b[m", 2147483647) == 0
+}
+
+fn test_escape_len_csi() -> bool {
+    return esc_len("\x1b[31mred", 0) == 5 &&
+        esc_len("\x1b[m", 0) == 3 &&
+        esc_len("ab\x1b[1;38;5;200mx", 2) == 13 &&
+        esc_len("\x1b[?25l", 0) == 6 &&
+        esc_len("\x1b[2 q", 0) == 5 &&
+        esc_len("\x1b[H", 0) == 3
+}
+
+fn test_escape_len_csi_truncated() -> bool {
+    return esc_len("\x1b[", 0) == 2 && esc_len("\x1b[31", 0) == 4 && esc_len("\x1b[31;", 0) == 5 && esc_len("\x1b[1 ", 0) == 4
+}
+
+fn test_escape_len_csi_malformed_stops_before_the_bad_byte() -> bool {
+    // A line feed, a control byte and a non-ASCII byte cannot be in a CSI.
+    var t = b("\x1b[31")
+    push(t, 200)
+    push(t, 'm')
+    return esc_len("\x1b[31\nm", 0) == 4 && esc_len("\x1b[\x07", 0) == 2 && ochre::escape_len(&t, 0) == 4
+}
+
+fn test_escape_len_osc() -> bool {
+    return esc_len("\x1b]0;title\x07rest", 0) == 10 &&
+        esc_len("\x1b]8;;u\x1b\\text", 0) == 8 &&
+        esc_len("\x1b]\x07", 0) == 3
+}
+
+fn test_escape_len_osc_truncated_runs_to_the_end() -> bool {
+    return esc_len("\x1b]0;abc", 0) == 7 && esc_len("\x1b]", 0) == 2
+}
+
+fn test_escape_len_osc_stops_before_another_escape() -> bool {
+    return esc_len("\x1b]0;ab\x1b[1mx", 0) == 6 && esc_len("\x1b]0;ab\x1b", 0) == 6
+}
+
+fn test_escape_len_other_string_sequences() -> bool {
+    return esc_len("\x1bPq#0\x1b\\x", 0) == 7 &&
+        esc_len("\x1b_app\x1b\\", 0) == 7 &&
+        esc_len("\x1b^pm\x07", 0) == 5 &&
+        esc_len("\x1bXsos\x1b\\", 0) == 7
+}
+
+fn test_escape_len_short_escapes() -> bool {
+    return esc_len("\x1b7", 0) == 2 && esc_len("\x1bc", 0) == 2 && esc_len("\x1bM", 0) == 2 && esc_len("\x1b(B", 0) == 3 && esc_len("\x1b#8", 0) == 3
+}
+
+fn test_escape_len_lone_escape() -> bool {
+    var t = b("\x1b")
+    push(t, 200)
+    return esc_len("\x1b", 0) == 1 && esc_len("\x1b\x1b[m", 0) == 1 && esc_len("\x1b\n", 0) == 1 && esc_len("\x1b\x01", 0) == 1 && ochre::escape_len(&t, 0) == 1
+}
+
+fn test_escape_len_intermediates_without_final() -> bool {
+    return esc_len("\x1b(", 0) == 2 && esc_len("\x1b(\n", 0) == 2
+}
+
+fn test_strip_plain_text_unchanged() -> bool {
+    return strip_is("hello, world", "hello, world") && strip_is("", "") && strip_is("中文 é", "中文 é")
+}
+
+fn test_strip_colours() -> bool {
+    return strip_is("\x1b[1;31merror\x1b[0m: \x1b[4mfile\x1b[m", "error: file")
+}
+
+fn test_strip_only_escapes() -> bool {
+    return strip_is("\x1b[0m\x1b[1m\x1b]0;t\x07", "")
+}
+
+fn test_strip_hyperlink() -> bool {
+    return strip_is("see \x1b]8;;http://x\x1b\\here\x1b]8;;\x1b\\.", "see here.") &&
+        strip_is("\x1b]8;id=1;http://x\x07here\x1b]8;;\x07", "here")
+}
+
+fn test_strip_cursor_and_erase_sequences() -> bool {
+    return strip_is("\r\x1b[2Kline\x1b[3A\x1b[?25l", "\rline")
+}
+
+fn test_strip_truncated_sequences() -> bool {
+    return strip_is("abc\x1b", "abc") && strip_is("abc\x1b[", "abc") && strip_is("abc\x1b[31", "abc") && strip_is("abc\x1b]0;title", "abc")
+}
+
+fn test_strip_malformed_csi_keeps_what_follows() -> bool {
+    return strip_is("a\x1b[31\nb", "a\nb") && strip_is("a\x1b\x1b[1mb", "ab") && strip_is("\x1b\x01x", "\x01x")
+}
+
+fn test_strip_osc_interrupted_by_csi() -> bool {
+    return strip_is("\x1b]0;ti\x1b[1mbold\x1b[0m", "bold")
+}
+
+fn test_strip_keeps_other_control_characters() -> bool {
+    return strip_is("a\tb\r\n\x07c", "a\tb\r\n\x07c")
+}
+
+fn test_strip_keeps_invalid_utf8() -> bool {
+    var t: bytes = seq_new()
+    push(t, 255)
+    append_str(&mut t, "\x1b[1m")
+    push(t, 128)
+    push(t, 27)
+    var out: bytes = seq_new()
+    ochre::strip_ansi(&t, &mut out)
+    return len(out) == 2 && out[0] == 255 && out[1] == 128
+}
+
+fn test_strip_appends() -> bool {
+    var out = b("> ")
+    ochre::strip_ansi(&b("\x1b[1mx\x1b[0m"), &mut out)
+    return same(&out, "> x")
+}
+
+fn test_strip_short_escapes() -> bool {
+    return strip_is("\x1b7save\x1b8\x1b(B", "save")
+}
+
+// ---------------------------------------------------------------------------
+// Display width
+// ---------------------------------------------------------------------------
+
+fn test_width_ascii() -> bool {
+    return w("") == 0 && w("a") == 1 && w("hello") == 5 && w("hello, world!") == 13 && w(" ") == 1
+}
+
+fn test_width_latin1() -> bool {
+    return w("é") == 1 && w("café") == 4 && w("ÀÿßÆ") == 4 && w("×÷°±") == 4
+}
+
+fn test_codepoint_width_ascii_and_controls() -> bool {
+    return cw(65, 1) && cw(32, 1) && cw(126, 1) &&
+        ochre::codepoint_width(0) == 0 && ochre::codepoint_width(9) == 0 && ochre::codepoint_width(31) == 0 &&
+        cw(127, 0) && cw(128, 0) && cw(159, 0) && cw(160, 1)
+}
+
+fn test_codepoint_width_latin1() -> bool {
+    // U+00AD soft hyphen counts 1; U+00D7 and U+20AC are East Asian Ambiguous.
+    return cw(161, 1) && cw(173, 1) && cw(215, 1) && cw(233, 1) && cw(255, 1) && cw(8364, 1)
+}
+
+fn test_codepoint_width_combining_marks() -> bool {
+    // U+0300, U+0301 combining acute, U+036F, U+0483, U+0489 (Me), Hebrew
+    // point, Thai vowel sign; U+0370 and U+0E01 are letters.
+    return cw(768, 0) && cw(769, 0) && cw(879, 0) && cw(880, 1) &&
+        cw(1155, 0) && cw(1161, 0) && cw(1456, 0) && cw(3633, 0) && cw(3585, 1) &&
+        cw(12441, 0) && cw(12330, 0)
+}
+
+fn test_codepoint_width_spacing_marks_count_one() -> bool {
+    // General category Mc: U+0903, U+093E.
+    return cw(2307, 1) && cw(2366, 1)
+}
+
+fn test_codepoint_width_format_characters() -> bool {
+    // U+200B zero width space, U+200C, U+200D zero width joiner, U+200E,
+    // U+2060 word joiner, U+FEFF, U+061C, U+180E, U+FFF9, U+E0001, U+E0020.
+    return cw(8203, 0) && cw(8204, 0) && cw(8205, 0) && cw(8206, 0) && cw(8288, 0) && cw(65279, 0) &&
+        cw(1564, 0) && cw(6158, 0) && cw(65529, 0) && cw(917505, 0) && cw(917536, 0)
+}
+
+fn test_codepoint_width_visible_format_characters() -> bool {
+    // Arabic number sign, end of ayah, Syriac abbreviation mark.
+    return cw(1536, 1) && cw(1541, 1) && cw(1757, 1) && cw(1807, 1)
+}
+
+fn test_codepoint_width_separators() -> bool {
+    return cw(8232, 0) && cw(8233, 0) && cw(8239, 1)
+}
+
+fn test_codepoint_width_variation_selectors() -> bool {
+    // U+FE00, U+FE0E, U+FE0F, U+E0100, U+E01EF.
+    return cw(65024, 0) && cw(65038, 0) && cw(65039, 0) && cw(917760, 0) && cw(917999, 0) && cw(918000, 1)
+}
+
+fn test_codepoint_width_cjk() -> bool {
+    // U+4E2D, U+3400, U+9FFF, U+F900, U+3042 hiragana, U+30A2 katakana,
+    // U+3000 ideographic space, U+2E80, U+A000 Yi; U+303F is narrow.
+    return cw(20013, 2) && cw(13312, 2) && cw(40959, 2) && cw(63744, 2) && cw(12354, 2) && cw(12450, 2) &&
+        cw(12288, 2) && cw(11904, 2) && cw(40960, 2) && cw(12351, 1)
+}
+
+fn test_codepoint_width_supplementary_ideographs() -> bool {
+    // U+20000, U+2FFFD, U+3FFFD, U+1B000; U+40000 is not wide.
+    return cw(131072, 2) && cw(196605, 2) && cw(262141, 2) && cw(110592, 2) && cw(262144, 1)
+}
+
+fn test_codepoint_width_hangul() -> bool {
+    // Syllables U+AC00 and U+D7A3; leading jamo U+1100 and U+115F are
+    // wide; medial and final jamo (U+1160, U+11A8, U+11FF, U+D7B0, U+D7FB)
+    // count 0; U+A960 is wide.
+    return cw(44032, 2) && cw(55203, 2) && cw(4352, 2) && cw(4447, 2) &&
+        cw(4448, 0) && cw(4520, 0) && cw(4607, 0) && cw(55216, 0) && cw(55291, 0) && cw(43360, 2)
+}
+
+fn test_codepoint_width_fullwidth_and_halfwidth_forms() -> bool {
+    // U+FF01, U+FF21 fullwidth A, U+FF5E, U+FFE0 are wide; U+FF61 and
+    // U+FFDC halfwidth forms are narrow; U+FE10, U+FE30, U+FE50 are wide.
+    return cw(65281, 2) && cw(65313, 2) && cw(65374, 2) && cw(65504, 2) && cw(65377, 1) && cw(65500, 1) &&
+        cw(65040, 2) && cw(65072, 2) && cw(65104, 2)
+}
+
+fn test_codepoint_width_emoji() -> bool {
+    // U+1F600, U+1F4A9, U+1F680, U+1F300, U+1F5FF, U+1F9FF, U+1FAF8,
+    // U+1F3FB (modifier), U+231A, U+26A1, U+2B50, U+1F004, U+1F0CF.
+    return cw(128512, 2) && cw(128169, 2) && cw(128640, 2) && cw(127744, 2) && cw(128511, 2) && cw(129535, 2) &&
+        cw(129784, 2) && cw(127995, 2) && cw(8986, 2) && cw(9889, 2) && cw(11088, 2) && cw(126980, 2) && cw(127183, 2)
+}
+
+fn test_codepoint_width_text_symbols_count_one() -> bool {
+    // U+2764 heavy black heart, U+2603 snowman, U+1F1E6 regional
+    // indicator, U+1F900, box drawing, block, half circle, braille.
+    return cw(10084, 1) && cw(9731, 1) && cw(127462, 1) && cw(129280, 1) && cw(9472, 1) && cw(9608, 1) && cw(9680, 1) && cw(10251, 1)
+}
+
+fn test_codepoint_width_outside_unicode() -> bool {
+    return ochre::codepoint_width(-1) == 1 && ochre::codepoint_width(-2147483647) == 1 && cw(1114111, 1) &&
+        ochre::codepoint_width(1114112) == 1 && ochre::codepoint_width(2147483647) == 1 &&
+        ochre::codepoint_width(55296) == 1
+}
+
+fn test_width_combining_sequence() -> bool {
+    // e, U+0301, x: two columns.
+    var t = b("e")
+    utf8(&mut t, 769)
+    push(t, 'x')
+    return ochre::width(&t) == 2 && len(t) == 4
+}
+
+fn test_width_cjk_text() -> bool {
+    return w("中") == 2 && w("中文") == 4 && w("a中b") == 4 && w("日本語のテキスト") == 16
+}
+
+fn test_width_hangul_text() -> bool {
+    return w("한글") == 4 && w("한") == 2
+}
+
+fn test_width_fullwidth_text() -> bool {
+    return w("ＡＢＣ") == 6 && w("ｱｲｳ") == 3
+}
+
+fn test_width_emoji() -> bool {
+    return w("😀") == 2 && w("a😀b") == 4 && w("🚀🚀") == 4
+}
+
+fn test_width_emoji_with_variation_selector() -> bool {
+    // U+2764 U+FE0F: the selector adds nothing.
+    var t: bytes = seq_new()
+    utf8(&mut t, 10084)
+    utf8(&mut t, 65039)
+    return ochre::width(&t) == 1
+}
+
+fn test_width_zwj_sequence_counts_each_emoji() -> bool {
+    // man, ZWJ, woman, ZWJ, girl.
+    var t: bytes = seq_new()
+    utf8(&mut t, 128104)
+    utf8(&mut t, 8205)
+    utf8(&mut t, 128105)
+    utf8(&mut t, 8205)
+    utf8(&mut t, 128103)
+    return ochre::width(&t) == 6
+}
+
+fn test_width_zero_width_only() -> bool {
+    var t: bytes = seq_new()
+    utf8(&mut t, 8203)
+    utf8(&mut t, 8205)
+    utf8(&mut t, 769)
+    return ochre::width(&t) == 0
+}
+
+fn test_width_invalid_bytes_count_one_each() -> bool {
+    var t: bytes = seq_new()
+    push(t, 255)
+    push(t, 254)
+    push(t, 128)
+    push(t, 191)
+    return ochre::width(&t) == 4
+}
+
+fn test_width_truncated_sequences() -> bool {
+    // A lead byte at the end, and a three-byte sequence missing its last byte.
+    var a = b("ab")
+    push(a, 195)
+    var c: bytes = seq_new()
+    push(c, 228)
+    push(c, 184)
+    var d: bytes = seq_new()
+    push(d, 240)
+    push(d, 159)
+    push(d, 152)
+    return ochre::width(&a) == 3 && ochre::width(&c) == 2 && ochre::width(&d) == 3
+}
+
+fn test_width_overlong_and_surrogate_forms() -> bool {
+    // C0 80 (overlong NUL), E0 80 80, ED A0 80 (U+D800), F4 90 80 80 (above U+10FFFF), F5.
+    var a: bytes = seq_new()
+    push(a, 192)
+    push(a, 128)
+    var c: bytes = seq_new()
+    push(c, 224)
+    push(c, 128)
+    push(c, 128)
+    var d: bytes = seq_new()
+    push(d, 237)
+    push(d, 160)
+    push(d, 128)
+    var e: bytes = seq_new()
+    push(e, 244)
+    push(e, 144)
+    push(e, 128)
+    push(e, 128)
+    var f: bytes = seq_new()
+    push(f, 245)
+    return ochre::width(&a) == 2 && ochre::width(&c) == 3 && ochre::width(&d) == 3 && ochre::width(&e) == 4 && ochre::width(&f) == 1
+}
+
+fn test_width_invalid_byte_between_valid_text() -> bool {
+    var t = b("a")
+    push(t, 255)
+    append_str(&mut t, "中")
+    push(t, 128)
+    push(t, 'b')
+    return ochre::width(&t) == 6
+}
+
+fn test_width_tabs() -> bool {
+    return w("\t") == 8 && w("a\tb") == 9 && w("1234567\t") == 8 && w("12345678\t") == 16 && w("\t\t") == 16 && w("ab\tcd\te") == 17
+}
+
+fn test_width_tab_after_wide_character() -> bool {
+    return w("中\tx") == 9 && w("中中中中\tx") == 17
+}
+
+fn test_width_is_the_widest_line() -> bool {
+    return w("ab\ncdef\ng") == 4 && w("abc\n") == 3 && w("\n") == 0 && w("\n\nxy") == 2 && w("\ta\nb") == 9
+}
+
+fn test_width_ignores_escapes() -> bool {
+    return w("\x1b[31mred\x1b[0m") == 3 && w("\x1b]8;;http://example.com\x1b\\link\x1b]8;;\x1b\\") == 4 && w("\x1b[2K") == 0
+}
+
+fn test_width_truncated_escape() -> bool {
+    return w("ab\x1b[3") == 2 && w("ab\x1b") == 2 && w("ab\x1b]0;title") == 2
+}
+
+fn test_width_control_characters() -> bool {
+    return w("a\rb") == 2 && w("a\x08") == 1 && w("a\0b") == 2 && w("\x07") == 0
+}
+
+fn test_width_escape_does_not_move_tab_stops() -> bool {
+    return w("\x1b[1ma\tb") == 9
+}
+
+fn test_expand_tabs() -> bool {
+    var a: bytes = seq_new()
+    var c: bytes = seq_new()
+    var d: bytes = seq_new()
+    let ok = ochre::expand_tabs(&b("a\tb"), 8, &mut a) && ochre::expand_tabs(&b("a\tbc\td"), 4, &mut c) && ochre::expand_tabs(&b("no tabs"), 8, &mut d)
+    return ok && same(&a, "a       b") && same(&c, "a   bc  d") && same(&d, "no tabs")
+}
+
+fn test_expand_tabs_per_line_and_by_width() -> bool {
+    var a: bytes = seq_new()
+    var c: bytes = seq_new()
+    var d: bytes = seq_new()
+    let ok = ochre::expand_tabs(&b("abc\n\tx"), 4, &mut a) && ochre::expand_tabs(&b("中\tx"), 4, &mut c) && ochre::expand_tabs(&b("\x1b[1m\tx"), 4, &mut d)
+    return ok && same(&a, "abc\n    x") && same(&c, "中  x") && same(&d, "\x1b[1m    x")
+}
+
+fn test_expand_tabs_clamps_the_tab_size() -> bool {
+    var a: bytes = seq_new()
+    var c: bytes = seq_new()
+    var d: bytes = seq_new()
+    let ok = ochre::expand_tabs(&b("a\tb"), 0, &mut a) && ochre::expand_tabs(&b("a\tb"), -9, &mut c) && ochre::expand_tabs(&b("\t"), 1000, &mut d)
+    return ok && same(&a, "a b") && same(&c, "a b") && len(d) == 64
+}
+
+// ---------------------------------------------------------------------------
+// Truncation
+// ---------------------------------------------------------------------------
+
+fn test_truncate_text_that_fits_is_unchanged() -> bool {
+    return trunc_is("hello", 5, "…", "hello") && trunc_is("hello", 80, "…", "hello") && trunc_is("", 5, "…", "") && trunc_is("", 0, "…", "")
+}
+
+fn test_truncate_cuts_and_adds_ellipsis() -> bool {
+    return trunc_is("hello world", 8, "…", "hello w…") && trunc_is("hello world", 8, "...", "hello...") && trunc_is("hello world", 10, "…", "hello wor…")
+}
+
+fn test_truncate_empty_ellipsis() -> bool {
+    return trunc_is("hello", 3, "", "hel")
+}
+
+fn test_truncate_to_zero_and_one_columns() -> bool {
+    return trunc_is("hello", 0, "…", "") && trunc_is("hello", 1, "…", "…") && trunc_is("hello", 0, "", "")
+}
+
+fn test_truncate_negative_width_is_zero() -> bool {
+    return trunc_is("hello", -5, "…", "") && trunc_is("hello", -2147483647, "", "")
+}
+
+fn test_truncate_ellipsis_wider_than_the_limit_is_left_out() -> bool {
+    return trunc_is("hello", 2, "...", "he") && trunc_is("hello", 3, "...", "...")
+}
+
+fn test_truncate_never_splits_a_wide_character() -> bool {
+    return trunc_is("中文字", 5, "…", "中文…") && trunc_is("中文字", 4, "…", "中…") && trunc_is("中文字", 3, "", "中") && trunc_is("中文字", 1, "", "")
+}
+
+fn test_truncate_keeps_combining_marks_with_their_base() -> bool {
+    // "e\u0301abc" cut to 2 columns keeps the accent on the e.
+    var t = b("e")
+    utf8(&mut t, 769)
+    append_str(&mut t, "abc")
+    var want = b("e")
+    utf8(&mut want, 769)
+    append_str(&mut want, "…")
+    var out: bytes = seq_new()
+    let ok = ochre::truncate(&t, 2, &b("…"), &mut out)
+    return ok && std::bytes_eq(&out, &want)
+}
+
+fn test_truncate_closes_an_open_style() -> bool {
+    return trunc_is("\x1b[31mhello world\x1b[0m", 8, "…", "\x1b[31mhello w…\x1b[0m")
+}
+
+fn test_truncate_closes_an_unclosed_style_even_when_it_fits() -> bool {
+    return trunc_is("\x1b[31mred", 10, "…", "\x1b[31mred\x1b[0m")
+}
+
+fn test_truncate_drops_escapes_after_the_cut() -> bool {
+    return trunc_is("\x1b[1mabcdef\x1b[0m tail \x1b[4mx", 4, "…", "\x1b[1mabc…\x1b[0m")
+}
+
+fn test_truncate_adds_no_reset_when_nothing_is_open() -> bool {
+    return trunc_is("\x1b[1mab\x1b[0mcdefgh", 5, "…", "\x1b[1mab\x1b[0mcd…")
+}
+
+fn test_truncate_never_splits_an_escape() -> bool {
+    return trunc_is("ab\x1b[31mcd", 3, "", "ab\x1b[31mc\x1b[0m") && trunc_is("abc\x1b[31mdef", 3, "", "abc\x1b[31m\x1b[0m")
+}
+
+fn test_truncate_closes_a_hyperlink() -> bool {
+    return trunc_is("\x1b]8;;http://x\x1b\\click here\x1b]8;;\x1b\\", 6, "…", "\x1b]8;;http://x\x1b\\click…\x1b]8;;\x1b\\")
+}
+
+fn test_truncate_each_line() -> bool {
+    return trunc_is("hello world\nhi\nanother long", 6, "…", "hello…\nhi\nanoth…") && trunc_is("abc\n", 2, "", "ab\n") && trunc_is("abc\n", 9, "", "abc\n")
+}
+
+fn test_truncate_keeps_empty_lines() -> bool {
+    return trunc_is("\n\nabcdef\n\n", 3, "…", "\n\nab…\n\n")
+}
+
+fn test_truncate_carries_a_style_to_the_next_line() -> bool {
+    return trunc_is("\x1b[32mhello world\nnext\x1b[0m", 6, "…", "\x1b[32mhello…\x1b[0m\n\x1b[32mnext\x1b[0m")
+}
+
+fn test_truncate_a_style_ended_in_the_cut_part_stays_ended() -> bool {
+    return trunc_is("\x1b[32mhello world\x1b[0m\nnext", 6, "…", "\x1b[32mhello…\x1b[0m\nnext")
+}
+
+fn test_truncate_invalid_utf8() -> bool {
+    var t: bytes = seq_new()
+    push(t, 255)
+    push(t, 254)
+    push(t, 253)
+    push(t, 252)
+    var out: bytes = seq_new()
+    let ok = ochre::truncate(&t, 3, &b("."), &mut out)
+    return ok && len(out) == 3 && out[0] == 255 && out[1] == 254 && out[2] == '.'
+}
+
+fn test_truncate_counts_tabs_from_the_line_start() -> bool {
+    return trunc_is("\tabc", 9, "", "\ta") && trunc_is("a\tb", 8, "", "a\t") && trunc_is("a\tb", 7, "", "a")
+}
+
+fn test_truncate_largest_width() -> bool {
+    return trunc_is("hello", 2147483647, "…", "hello")
+}
+
+fn test_truncate_appends() -> bool {
+    var out = b("[")
+    let ok = ochre::truncate(&b("abcdef"), 4, &b("~"), &mut out)
+    return ok && same(&out, "[abc~")
+}
+
+fn test_truncate_result_is_never_wider_than_the_limit() -> bool {
+    let t = b("a中\tb\x1b[1mé😀 x\x1b[0m end")
+    for limit in 0..30 {
+        var out: bytes = seq_new()
+        let ok = ochre::truncate(&t, limit, &b("…"), &mut out)
+        if !ok || ochre::width(&out) > limit {
+            print(limit)
+            return false
+        }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Wrapping
+// ---------------------------------------------------------------------------
+
+fn test_wrap_simple() -> bool {
+    return wrap_is("the quick brown fox", 10, "the quick\nbrown fox") && wrap_is("the quick brown fox", 80, "the quick brown fox")
+}
+
+fn test_wrap_exact_fit() -> bool {
+    return wrap_is("aaa bbb", 7, "aaa bbb") && wrap_is("aaa bbb", 6, "aaa\nbbb") && wrap_is("aaa bbb ccc", 7, "aaa bbb\nccc")
+}
+
+fn test_wrap_empty_and_blank_text() -> bool {
+    return wrap_is("", 10, "") && wrap_is("   ", 10, "") && wrap_is(" \t ", 10, "")
+}
+
+fn test_wrap_width_one() -> bool {
+    return wrap_is("ab cd", 1, "a\nb\nc\nd") && wrap_is("a b", 1, "a\nb")
+}
+
+fn test_wrap_zero_and_negative_width_act_as_one() -> bool {
+    return wrap_is("ab c", 0, "a\nb\nc") && wrap_is("ab c", -7, "a\nb\nc")
+}
+
+fn test_wrap_breaks_a_long_word() -> bool {
+    return wrap_is("abcdefghij", 4, "abcd\nefgh\nij") && wrap_is("abcdefgh", 4, "abcd\nefgh")
+}
+
+fn test_wrap_long_word_starts_on_its_own_line() -> bool {
+    return wrap_is("hi abcdefghij yo", 4, "hi\nabcd\nefgh\nij\nyo") && wrap_is("hi abcdefghij y", 4, "hi\nabcd\nefgh\nij y")
+}
+
+fn test_wrap_long_word_kept_whole() -> bool {
+    var o = ochre::wrap_options(4)
+    o.break_long = false
+    return wrap_with("hi abcdefghij x", o, "hi\nabcdefghij\nx") && wrap_with("abcdefghij", o, "abcdefghij")
+}
+
+fn test_wrap_keeps_line_feeds() -> bool {
+    return wrap_is("a b\n\nc d", 10, "a b\n\nc d") && wrap_is("one\ntwo\nthree", 80, "one\ntwo\nthree")
+}
+
+fn test_wrap_keeps_a_final_line_feed() -> bool {
+    return wrap_is("abc\n", 10, "abc\n") && wrap_is("\n\n", 10, "\n\n") && wrap_is("abc def\n", 3, "abc\ndef\n")
+}
+
+fn test_wrap_drops_trailing_spaces() -> bool {
+    return wrap_is("hello   ", 10, "hello") && wrap_is("hello   \nworld  ", 10, "hello\nworld") && wrap_is("ab   ", 2, "ab")
+}
+
+fn test_wrap_keeps_spacing_inside_a_line() -> bool {
+    return wrap_is("a  b   c", 10, "a  b   c")
+}
+
+fn test_wrap_drops_spacing_at_a_break() -> bool {
+    return wrap_is("aaa   bbb", 5, "aaa\nbbb") && wrap_is("aaa    bbb    ccc", 3, "aaa\nbbb\nccc")
+}
+
+fn test_wrap_keeps_leading_spaces_of_a_paragraph() -> bool {
+    return wrap_is("  indented text", 20, "  indented text") && wrap_is("  ab cd", 5, "  ab\ncd") && wrap_is("a\n  b", 5, "a\n  b")
+}
+
+fn test_wrap_drops_leading_spaces_that_do_not_fit() -> bool {
+    return wrap_is("   abcdef", 6, "abcdef") && wrap_is("   abcdefgh", 6, "abcdef\ngh")
+}
+
+fn test_wrap_tab_is_one_space() -> bool {
+    return wrap_is("a\tb", 10, "a b") && wrap_is("a\t\tb", 10, "a  b")
+}
+
+fn test_wrap_first_line_indent() -> bool {
+    var o = ochre::wrap_options(7)
+    o.indent = 2
+    return wrap_with("aaa bbb ccc", o, "  aaa\nbbb ccc") && wrap_with("a\nb", o, "  a\n  b")
+}
+
+fn test_wrap_hanging_indent() -> bool {
+    var o = ochre::wrap_options(8)
+    o.hanging = 4
+    return wrap_with("aaa bbb ccc ddd", o, "aaa bbb\n    ccc\n    ddd") && wrap_with("- one two\n- six ten", o, "- one\n    two\n- six\n    ten")
+}
+
+fn test_wrap_both_indents() -> bool {
+    var o = ochre::wrap_options(10)
+    o.indent = 4
+    o.hanging = 2
+    return wrap_with("aaa bbb ccc ddd eee", o, "    aaa\n  bbb ccc\n  ddd eee")
+}
+
+fn test_wrap_indents_are_clamped_to_leave_one_column() -> bool {
+    var o = ochre::wrap_options(5)
+    o.indent = 100
+    o.hanging = -3
+    var p = ochre::wrap_options(3)
+    p.hanging = 3
+    return wrap_with("ab cd", o, "    a\nb cd") && wrap_with("abc", p, "abc") && wrap_with("abcd", p, "abc\n  d")
+}
+
+fn test_wrap_no_indent_on_empty_lines() -> bool {
+    var o = ochre::wrap_options(10)
+    o.indent = 2
+    return wrap_with("a\n\nb\n", o, "  a\n\n  b\n")
+}
+
+fn test_wrap_long_word_with_hanging_indent() -> bool {
+    var o = ochre::wrap_options(5)
+    o.hanging = 2
+    return wrap_with("abcdefghijk", o, "abcde\n  fgh\n  ijk")
+}
+
+fn test_wrap_wide_characters() -> bool {
+    return wrap_is("中文字符", 4, "中文\n字符") && wrap_is("中文字符", 5, "中文\n字符") && wrap_is("中文 字符", 6, "中文\n字符") && wrap_is("中文 字符", 9, "中文 字符")
+}
+
+fn test_wrap_wide_character_in_one_column_overflows() -> bool {
+    return wrap_is("中文", 1, "中\n文") && wrap_is("a中", 1, "a\n中")
+}
+
+fn test_wrap_keeps_combining_marks_with_their_base() -> bool {
+    var t = b("e")
+    utf8(&mut t, 769)
+    push(t, 'e')
+    utf8(&mut t, 769)
+    var want = b("e")
+    utf8(&mut want, 769)
+    append_str(&mut want, "\ne")
+    utf8(&mut want, 769)
+    var out: bytes = seq_new()
+    let ok = ochre::wrap(&t, ochre::wrap_options(1), &mut out)
+    return ok && std::bytes_eq(&out, &want)
+}
+
+fn test_wrap_invalid_utf8() -> bool {
+    var t: bytes = seq_new()
+    push(t, 255)
+    push(t, 254)
+    push(t, 253)
+    var out: bytes = seq_new()
+    let ok = ochre::wrap(&t, ochre::wrap_options(2), &mut out)
+    return ok && len(out) == 4 && out[0] == 255 && out[1] == 254 && out[2] == '\n' && out[3] == 253
+}
+
+fn test_wrap_escapes_take_no_columns() -> bool {
+    return wrap_is("\x1b[31mhello\x1b[0m world", 11, "\x1b[31mhello\x1b[0m world") && wrap_is("\x1b[31mab\x1b[0m \x1b[32mcd\x1b[0m", 5, "\x1b[31mab\x1b[0m \x1b[32mcd\x1b[0m")
+}
+
+fn test_wrap_style_across_a_line_break() -> bool {
+    return wrap_is("\x1b[31mhello world\x1b[0m", 5, "\x1b[31mhello\x1b[0m\n\x1b[31mworld\x1b[0m")
+}
+
+fn test_wrap_style_across_a_line_feed() -> bool {
+    return wrap_is("\x1b[1mab\ncd\x1b[0m", 10, "\x1b[1mab\x1b[0m\n\x1b[1mcd\x1b[0m") && wrap_is("\x1b[1mab\n\ncd\x1b[0m", 10, "\x1b[1mab\x1b[0m\n\n\x1b[1mcd\x1b[0m")
+}
+
+fn test_wrap_style_is_reapplied_after_the_indent() -> bool {
+    var o = ochre::wrap_options(4)
+    o.hanging = 2
+    return wrap_with("\x1b[4maa bb\x1b[0m", o, "\x1b[4maa\x1b[0m\n  \x1b[4mbb\x1b[0m")
+}
+
+fn test_wrap_style_across_three_lines() -> bool {
+    return wrap_is("\x1b[1;34maa bb cc\x1b[0m dd", 2, "\x1b[1;34maa\x1b[0m\n\x1b[1;34mbb\x1b[0m\n\x1b[1;34mcc\x1b[0m\ndd")
+}
+
+fn test_wrap_reapplies_the_style_in_one_sequence() -> bool {
+    // Three sequences and a 24-bit colour come back as one, in fixed order.
+    return wrap_is("\x1b[38;2;1;2;3m\x1b[4m\x1b[1mab cd", 2, "\x1b[38;2;1;2;3m\x1b[4m\x1b[1mab\x1b[0m\n\x1b[1;4;38;2;1;2;3mcd\x1b[0m")
+}
+
+fn test_wrap_closes_an_unclosed_style_at_the_end() -> bool {
+    return wrap_is("\x1b[1mab", 10, "\x1b[1mab\x1b[0m")
+}
+
+fn test_wrap_tracks_attribute_off_codes() -> bool {
+    return wrap_is("\x1b[1ma\x1b[22m b", 1, "\x1b[1ma\x1b[22m\nb") && wrap_is("\x1b[1;31ma\x1b[39m b", 1, "\x1b[1;31ma\x1b[39m\x1b[0m\n\x1b[1mb\x1b[0m")
+}
+
+fn test_wrap_tracks_background_and_bright_colours() -> bool {
+    return wrap_is("\x1b[44;93ma b", 1, "\x1b[44;93ma\x1b[0m\n\x1b[93;44mb\x1b[0m") && wrap_is("\x1b[48;5;7ma b", 1, "\x1b[48;5;7ma\x1b[0m\n\x1b[48;5;7mb\x1b[0m")
+}
+
+fn test_wrap_ignores_escapes_that_are_not_styles() -> bool {
+    // A cursor movement and a private-mode sequence are kept but change nothing.
+    return wrap_is("\x1b[2Ca \x1b[?25lb", 1, "\x1b[2Ca\n\x1b[?25lb")
+}
+
+fn test_wrap_hyperlink_across_a_line_break() -> bool {
+    return wrap_is("\x1b]8;;http://x\x1b\\aa bb\x1b]8;;\x1b\\", 2, "\x1b]8;;http://x\x1b\\aa\x1b]8;;\x1b\\\n\x1b]8;;http://x\x1b\\bb\x1b]8;;\x1b\\")
+}
+
+fn test_wrap_hyperlink_with_bel_and_parameters() -> bool {
+    return wrap_is("\x1b]8;id=7;http://x\x07aa bb\x1b]8;;\x07", 2, "\x1b]8;id=7;http://x\x07aa\x1b]8;;\x1b\\\n\x1b]8;id=7;http://x\x1b\\bb\x1b]8;;\x07")
+}
+
+fn test_wrap_hyperlink_and_style_together() -> bool {
+    return wrap_is("\x1b[1m\x1b]8;;u\x1b\\a b", 1, "\x1b[1m\x1b]8;;u\x1b\\a\x1b]8;;\x1b\\\x1b[0m\n\x1b[1m\x1b]8;;u\x1b\\b\x1b]8;;\x1b\\\x1b[0m")
+}
+
+fn test_wrap_trailing_reset_stays_on_its_line() -> bool {
+    return wrap_is("aaaa \x1b[0m", 4, "aaaa\x1b[0m") && wrap_is("\x1b[1maaaa \x1b[0m bb", 4, "\x1b[1maaaa\x1b[0m\nbb")
+}
+
+fn test_wrap_escape_inside_a_broken_word() -> bool {
+    return wrap_is("ab\x1b[31mcdef", 2, "ab\x1b[31m\x1b[0m\n\x1b[31mcd\x1b[0m\n\x1b[31mef\x1b[0m")
+}
+
+fn test_wrap_truncated_escape_at_the_end() -> bool {
+    return wrap_is("ab cd\x1b[3", 2, "ab\ncd\x1b[3") && wrap_is("ab \x1b", 2, "ab\x1b")
+}
+
+fn test_wrap_largest_width() -> bool {
+    return wrap_is("a b  c", 2147483647, "a b  c")
+}
+
+fn test_wrap_appends() -> bool {
+    var out = b("> ")
+    let ok = ochre::wrap(&b("aa bb"), ochre::wrap_options(2), &mut out)
+    return ok && same(&out, "> aa\nbb")
+}
+
+fn test_wrap_lines_are_never_wider_than_the_width() -> bool {
+    let t = b("The quick  brown fox, 中文字符 jumps over\tthe \x1b[1mlazy\x1b[0m dog; supercalifragilistic.\n\nEnd 😀😀😀.")
+    for cols in 2..40 {
+        var out: bytes = seq_new()
+        let ok = ochre::wrap(&t, ochre::wrap_options(cols), &mut out)
+        if !ok || ochre::width(&out) > cols {
+            print(cols)
+            return false
+        }
+    }
+    return true
+}
+
+fn test_wrap_keeps_every_word() -> bool {
+    // Wrapping changes spacing only: without spaces and line feeds the text is the same.
+    let t = b("alpha beta  gamma\ndelta epsilonzetaetatheta iota")
+    var plain: bytes = seq_new()
+    for c in &t {
+        if *c != ' ' && *c != '\n' {
+            push(plain, *c)
+        }
+    }
+    for cols in 1..20 {
+        var out: bytes = seq_new()
+        let ok = ochre::wrap(&t, ochre::wrap_options(cols), &mut out)
+        var got: bytes = seq_new()
+        for c in &out {
+            if *c != ' ' && *c != '\n' {
+                push(got, *c)
+            }
+        }
+        if !ok || !std::bytes_eq(&got, &plain) {
+            print(cols)
+            return false
+        }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Padding and fitting
+// ---------------------------------------------------------------------------
+
+fn test_pad_left_right_center() -> bool {
+    return pad_is("ab", 5, Align::Left, "ab   ") && pad_is("ab", 5, Align::Right, "   ab") && pad_is("ab", 5, Align::Center, " ab  ") && pad_is("ab", 6, Align::Center, "  ab  ")
+}
+
+fn test_pad_text_already_wide_enough() -> bool {
+    return pad_is("abcdef", 3, Align::Left, "abcdef") && pad_is("abc", 3, Align::Right, "abc") && pad_is("abc", 0, Align::Center, "abc") && pad_is("abc", -4, Align::Left, "abc")
+}
+
+fn test_pad_empty_text() -> bool {
+    return pad_is("", 3, Align::Left, "   ") && pad_is("", 0, Align::Left, "")
+}
+
+fn test_pad_uses_display_width() -> bool {
+    return pad_is("中", 4, Align::Left, "中  ") && pad_is("中文", 5, Align::Right, " 中文") && pad_is("é", 3, Align::Center, " é ")
+}
+
+fn test_pad_ignores_escapes() -> bool {
+    return pad_is("\x1b[1mab\x1b[0m", 4, Align::Right, "  \x1b[1mab\x1b[0m") && pad_is("\x1b[1mab\x1b[0m", 4, Align::Left, "\x1b[1mab\x1b[0m  ")
+}
+
+fn test_pad_each_line() -> bool {
+    return pad_is("a\nbcd", 3, Align::Left, "a  \nbcd") && pad_is("a\n\nb", 2, Align::Right, " a\n  \n b") && pad_is("a\n", 2, Align::Left, "a \n  ")
+}
+
+fn test_pad_clamps_a_huge_width() -> bool {
+    var out: bytes = seq_new()
+    let ok = ochre::pad(&b("x"), 2147483647, Align::Left, &mut out)
+    return ok && len(out) == 65535 && ochre::max_columns() == 65535
+}
+
+fn test_fit_cuts_or_pads() -> bool {
+    return fit_is("hello world", 8, Align::Left, "hello w…") && fit_is("hi", 5, Align::Right, "   hi") && fit_is("hi", 5, Align::Center, " hi  ") && fit_is("hello", 5, Align::Left, "hello")
+}
+
+fn test_fit_wide_character_leaves_a_padded_gap() -> bool {
+    return fit_is("中文字", 4, Align::Left, "中… ") && fit_is("中文字", 4, Align::Right, " 中…")
+}
+
+fn test_fit_zero_columns() -> bool {
+    return fit_is("abc", 0, Align::Left, "") && fit_is("", 0, Align::Left, "")
+}
+
+fn test_fit_is_exactly_as_wide_as_asked() -> bool {
+    let t = b("a中\x1b[1mbé😀 x\x1b[0m end")
+    for cols in 0..30 {
+        var out: bytes = seq_new()
+        let ok = ochre::fit(&t, cols, Align::Center, &b("…"), &mut out)
+        if !ok || ochre::width(&out) != cols {
+            print(cols)
+            return false
+        }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Tables
+// ---------------------------------------------------------------------------
+
+fn test_table_unicode() -> bool {
+    let t = fruit()
+    return table_is(&t, "┌───────┬─────┐\n│ Name  │ Qty │\n├───────┼─────┤\n│ apple │   3 │\n│ kiwi  │  12 │\n└───────┴─────┘\n")
+}
+
+fn test_table_ascii() -> bool {
+    var t = fruit()
+    t.border = Border::Ascii
+    return table_is(&t, "+-------+-----+\n| Name  | Qty |\n+-------+-----+\n| apple |   3 |\n| kiwi  |  12 |\n+-------+-----+\n")
+}
+
+fn test_table_plain() -> bool {
+    var t = fruit()
+    t.border = Border::Plain
+    return table_is(&t, "Name   Qty\napple    3\nkiwi    12\n")
+}
+
+fn test_table_markdown() -> bool {
+    var t = fruit()
+    t.border = Border::Markdown
+    return table_is(&t, "| Name  | Qty |\n| ----- | --: |\n| apple |   3 |\n| kiwi  |  12 |\n")
+}
+
+fn test_table_without_header() -> bool {
+    var t = fruit()
+    t.show_header = false
+    let unicode = table_is(&t, "┌───────┬────┐\n│ apple │  3 │\n│ kiwi  │ 12 │\n└───────┴────┘\n")
+    t.border = Border::Plain
+    return unicode && table_is(&t, "apple   3\nkiwi   12\n")
+}
+
+fn test_table_markdown_always_has_a_header() -> bool {
+    var t = fruit()
+    t.show_header = false
+    t.border = Border::Markdown
+    return table_is(&t, "| Name  | Qty |\n| ----- | --: |\n| apple |   3 |\n| kiwi  |  12 |\n")
+}
+
+fn test_table_row_lines() -> bool {
+    var t = fruit()
+    t.row_lines = true
+    let unicode = table_is(&t, "┌───────┬─────┐\n│ Name  │ Qty │\n├───────┼─────┤\n│ apple │   3 │\n├───────┼─────┤\n│ kiwi  │  12 │\n└───────┴─────┘\n")
+    t.border = Border::Ascii
+    t.show_header = false
+    return unicode && table_is(&t, "+-------+----+\n| apple |  3 |\n+-------+----+\n| kiwi  | 12 |\n+-------+----+\n")
+}
+
+fn test_table_row_lines_do_not_apply_to_plain_and_markdown() -> bool {
+    var t = fruit()
+    t.row_lines = true
+    t.border = Border::Plain
+    let plain = table_is(&t, "Name   Qty\napple    3\nkiwi    12\n")
+    t.border = Border::Markdown
+    return plain && table_is(&t, "| Name  | Qty |\n| ----- | --: |\n| apple |   3 |\n| kiwi  |  12 |\n")
+}
+
+fn test_table_no_columns_is_empty() -> bool {
+    let t = ochre::new_table()
+    return table_is(&t, "")
+}
+
+fn test_table_columns_without_rows() -> bool {
+    var t = ochre::new_table()
+    ochre::add_column(&mut t, &b("Name"), Align::Left)
+    ochre::add_column(&mut t, &b("Qty"), Align::Right)
+    let unicode = table_is(&t, "┌──────┬─────┐\n│ Name │ Qty │\n└──────┴─────┘\n")
+    t.border = Border::Markdown
+    let markdown = table_is(&t, "| Name | Qty |\n| ---- | --: |\n")
+    t.border = Border::Plain
+    let plain = table_is(&t, "Name  Qty\n")
+    t.border = Border::Ascii
+    t.show_header = false
+    return unicode && markdown && plain && table_is(&t, "+--+--+\n+--+--+\n")
+}
+
+fn test_table_center_alignment() -> bool {
+    var t = ochre::new_table()
+    ochre::add_column(&mut t, &b("Status"), Align::Center)
+    ochre::add_row(&mut t)
+    ochre::add_cell_str(&mut t, "ok")
+    ochre::add_row(&mut t)
+    ochre::add_cell_str(&mut t, "bad")
+    let unicode = table_is(&t, "┌────────┐\n│ Status │\n├────────┤\n│   ok   │\n│  bad   │\n└────────┘\n")
+    t.border = Border::Markdown
+    return unicode && table_is(&t, "| Status |\n| :----: |\n|   ok   |\n|  bad   |\n")
+}
+
+fn test_table_missing_cells_are_empty() -> bool {
+    var t = fruit()
+    ochre::add_row(&mut t)
+    ochre::add_cell_str(&mut t, "fig")
+    ochre::add_row(&mut t)
+    t.border = Border::Ascii
+    return table_is(&t, "+-------+-----+\n| Name  | Qty |\n+-------+-----+\n| apple |   3 |\n| kiwi  |  12 |\n| fig   |     |\n|       |     |\n+-------+-----+\n")
+}
+
+fn test_table_extra_cells_add_columns() -> bool {
+    var t = ochre::new_table()
+    ochre::add_column(&mut t, &b("A"), Align::Right)
+    ochre::add_cell_str(&mut t, "1")
+    ochre::add_cell_str(&mut t, "two")
+    ochre::add_cell_str(&mut t, "3")
+    t.border = Border::Ascii
+    return len(t.columns) == 3 && len(t.rows) == 1 && table_is(&t, "+---+-----+---+\n| A |     |   |\n+---+-----+---+\n| 1 | two | 3 |\n+---+-----+---+\n")
+}
+
+fn test_table_cell_of_several_lines() -> bool {
+    var t = ochre::new_table()
+    ochre::add_column(&mut t, &b("Key"), Align::Left)
+    ochre::add_column(&mut t, &b("N"), Align::Right)
+    ochre::add_row(&mut t)
+    ochre::add_cell_str(&mut t, "one\ntwo two\n\nfour")
+    ochre::add_cell_str(&mut t, "1")
+    ochre::add_row(&mut t)
+    ochre::add_cell_str(&mut t, "x")
+    ochre::add_cell_str(&mut t, "22\n3")
+    let unicode = table_is(&t, "┌─────────┬────┐\n│ Key     │  N │\n├─────────┼────┤\n│ one     │  1 │\n│ two two │    │\n│         │    │\n│ four    │    │\n│ x       │ 22 │\n│         │  3 │\n└─────────┴────┘\n")
+    t.border = Border::Plain
+    return unicode && table_is(&t, "Key       N\none       1\ntwo two\n\nfour\nx        22\n          3\n")
+}
+
+fn test_table_header_of_several_lines() -> bool {
+    var t = one_column("First\nname", "Ada")
+    t.border = Border::Ascii
+    return table_is(&t, "+-------+\n| First |\n| name  |\n+-------+\n| Ada   |\n+-------+\n")
+}
+
+fn test_table_column_limit_wraps() -> bool {
+    var t = one_column("Text", "hello wide world")
+    let ok = ochre::set_limit(&mut t, 0, 5, Overflow::Wrap)
+    return ok && table_is(&t, "┌───────┐\n│ Text  │\n├───────┤\n│ hello │\n│ wide  │\n│ world │\n└───────┘\n")
+}
+
+fn test_table_column_limit_wraps_a_long_word() -> bool {
+    var t = one_column("T", "abcdefgh")
+    let ok = ochre::set_limit(&mut t, 0, 3, Overflow::Wrap)
+    t.border = Border::Ascii
+    return ok && table_is(&t, "+-----+\n| T   |\n+-----+\n| abc |\n| def |\n| gh  |\n+-----+\n")
+}
+
+fn test_table_column_limit_truncates() -> bool {
+    var t = one_column("Text", "hello wide world")
+    let ok = ochre::set_limit(&mut t, 0, 6, Overflow::Truncate)
+    return ok && table_is(&t, "┌────────┐\n│ Text   │\n├────────┤\n│ hello… │\n└────────┘\n")
+}
+
+fn test_table_truncates_each_line_of_a_cell() -> bool {
+    var t = one_column("T", "abcdef\nxy\nlonger line")
+    let ok = ochre::set_limit(&mut t, 0, 4, Overflow::Truncate)
+    t.border = Border::Plain
+    return ok && table_is(&t, "T\nabc…\nxy\nlon…\n")
+}
+
+fn test_table_custom_ellipsis() -> bool {
+    var t = one_column("T", "abcdefgh")
+    let ok = ochre::set_limit(&mut t, 0, 5, Overflow::Truncate)
+    t.ellipsis = b("..")
+    t.border = Border::Plain
+    return ok && table_is(&t, "T\nabc..\n")
+}
+
+fn test_table_limit_larger_than_the_content_changes_nothing() -> bool {
+    var t = fruit()
+    let ok = ochre::set_limit(&mut t, 0, 40, Overflow::Truncate)
+    t.border = Border::Plain
+    return ok && table_is(&t, "Name   Qty\napple    3\nkiwi    12\n")
+}
+
+fn test_table_limit_zero_removes_the_limit() -> bool {
+    var t = one_column("T", "abcdefgh")
+    let a = ochre::set_limit(&mut t, 0, 3, Overflow::Truncate)
+    let c = ochre::set_limit(&mut t, 0, 0, Overflow::Truncate)
+    t.border = Border::Plain
+    return a && c && table_is(&t, "T\nabcdefgh\n")
+}
+
+fn test_table_setters_reject_a_bad_column() -> bool {
+    var t = fruit()
+    return !ochre::set_limit(&mut t, 2, 5, Overflow::Wrap) && !ochre::set_limit(&mut t, -1, 5, Overflow::Wrap) &&
+        !ochre::set_align(&mut t, 2, Align::Left) && !ochre::set_align(&mut t, -1, Align::Left) && ochre::set_align(&mut t, 1, Align::Left)
+}
+
+fn test_table_set_align() -> bool {
+    var t = fruit()
+    let ok = ochre::set_align(&mut t, 0, Align::Right) && ochre::set_align(&mut t, 1, Align::Left)
+    t.border = Border::Plain
+    return ok && table_is(&t, " Name  Qty\napple  3\n kiwi  12\n")
+}
+
+fn test_table_add_returns_indexes() -> bool {
+    var t = ochre::new_table()
+    let c0 = ochre::add_column(&mut t, &b("a"), Align::Left)
+    let c1 = ochre::add_column(&mut t, &b("b"), Align::Left)
+    let r0 = ochre::add_row(&mut t)
+    let r1 = ochre::add_row(&mut t)
+    return c0 == 0 && c1 == 1 && r0 == 0 && r1 == 1
+}
+
+fn test_table_widths_natural() -> bool {
+    var t = fruit()
+    let with_header = widths_are(&t, 5, 3)
+    t.show_header = false
+    return with_header && widths_are(&t, 5, 2)
+}
+
+fn two_wide(first: &str, second: &str) -> Table {
+    var t = ochre::new_table()
+    ochre::add_column(&mut t, &b("A"), Align::Left)
+    ochre::add_column(&mut t, &b("B"), Align::Left)
+    ochre::add_row(&mut t)
+    ochre::add_cell_str(&mut t, first)
+    ochre::add_cell_str(&mut t, second)
+    return t
+}
+
+fn test_table_widths_shrink_the_widest_column() -> bool {
+    // Natural widths 20 and 3; a Unicode grid spends 7 columns, leaving 13.
+    var t = two_wide("aaaaaaaaaaaaaaaaaaaa", "bbb")
+    t.max_columns = 20
+    let unicode = widths_are(&t, 10, 3)
+    t.border = Border::Plain
+    return unicode && widths_are(&t, 15, 3)
+}
+
+fn test_table_widths_shrink_equal_columns_together() -> bool {
+    // 10 + 10 in 14 columns of text: 7 and 7. In 15: the left one gets the spare column.
+    var t = two_wide("aaaaaaaaaa", "bbbbbbbbbb")
+    t.border = Border::Plain
+    t.max_columns = 16
+    let even = widths_are(&t, 7, 7)
+    t.max_columns = 17
+    return even && widths_are(&t, 8, 7)
+}
+
+fn test_table_widths_narrow_columns_keep_their_width() -> bool {
+    var t = two_wide("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbb")
+    t.border = Border::Plain
+    t.max_columns = 12
+    let a = widths_are(&t, 6, 4)
+    t.max_columns = 9
+    let c = widths_are(&t, 4, 3)
+    t.max_columns = 10
+    return a && c && widths_are(&t, 4, 4)
+}
+
+fn test_table_widths_never_below_one() -> bool {
+    var t = two_wide("aaaa", "bbbb")
+    t.max_columns = 1
+    let unicode = widths_are(&t, 1, 1)
+    t.max_columns = -5
+    return unicode && widths_are(&t, 4, 4)
+}
+
+fn test_table_widths_fit_exactly_is_untouched() -> bool {
+    var t = two_wide("aaaa", "bbbb")
+    t.max_columns = 15
+    let exact = widths_are(&t, 4, 4)
+    t.max_columns = 14
+    return exact && widths_are(&t, 4, 3)
+}
+
+fn test_table_widths_column_limit_then_total() -> bool {
+    var t = two_wide("aaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbb")
+    let ok = ochre::set_limit(&mut t, 0, 6, Overflow::Wrap)
+    t.border = Border::Plain
+    let limited = widths_are(&t, 6, 12)
+    t.max_columns = 12
+    return ok && limited && widths_are(&t, 5, 5)
+}
+
+fn test_table_widths_markdown_ignores_limits() -> bool {
+    var t = two_wide("aaaaaaaaaa", "b")
+    let ok = ochre::set_limit(&mut t, 0, 4, Overflow::Truncate)
+    t.max_columns = 8
+    t.border = Border::Markdown
+    return ok && widths_are(&t, 10, 3)
+}
+
+fn test_table_widths_append() -> bool {
+    let t = fruit()
+    var ws: [i32] = seq_new()
+    push(ws, 99)
+    ochre::table_widths(&t, &mut ws)
+    return len(ws) == 3 && ws[0] == 99 && ws[1] == 5 && ws[2] == 3
+}
+
+fn test_table_max_columns_wraps_cells() -> bool {
+    var t = ochre::new_table()
+    ochre::add_column(&mut t, &b("Name"), Align::Left)
+    ochre::add_column(&mut t, &b("Note"), Align::Left)
+    ochre::add_row(&mut t)
+    ochre::add_cell_str(&mut t, "ochre")
+    ochre::add_cell_str(&mut t, "styled text and tables for terminals")
+    t.max_columns = 24
+    return table_is(&t, "┌───────┬──────────────┐\n│ Name  │ Note         │\n├───────┼──────────────┤\n│ ochre │ styled text  │\n│       │ and tables   │\n│       │ for          │\n│       │ terminals    │\n└───────┴──────────────┘\n")
+}
+
+fn test_table_max_columns_is_respected() -> bool {
+    var t = two_wide("alpha beta gamma delta epsilon", "one two three four five six seven")
+    for cols in 11..60 {
+        t.max_columns = cols
+        var out: bytes = seq_new()
+        let ok = ochre::render_table(&t, &mut out)
+        if !ok || ochre::width(&out) > cols {
+            print(cols)
+            return false
+        }
+    }
+    return true
+}
+
+fn test_table_header_wraps_too() -> bool {
+    var t = one_column("Long header", "x")
+    t.max_columns = 10
+    t.border = Border::Ascii
+    return table_is(&t, "+--------+\n| Long   |\n| header |\n+--------+\n| x      |\n+--------+\n")
+}
+
+fn test_table_wide_characters() -> bool {
+    var t = ochre::new_table()
+    ochre::add_column(&mut t, &b("名前"), Align::Left)
+    ochre::add_column(&mut t, &b("数"), Align::Right)
+    ochre::add_row(&mut t)
+    ochre::add_cell_str(&mut t, "りんご")
+    ochre::add_cell_str(&mut t, "3")
+    ochre::add_row(&mut t)
+    ochre::add_cell_str(&mut t, "kiwi")
+    ochre::add_cell_str(&mut t, "12")
+    return table_is(&t, "┌────────┬────┐\n│ 名前   │ 数 │\n├────────┼────┤\n│ りんご │  3 │\n│ kiwi   │ 12 │\n└────────┴────┘\n")
+}
+
+fn test_table_wraps_wide_characters() -> bool {
+    var t = one_column("T", "中文字符")
+    let ok = ochre::set_limit(&mut t, 0, 5, Overflow::Wrap)
+    t.border = Border::Ascii
+    return ok && table_is(&t, "+-------+\n| T     |\n+-------+\n| 中文  |\n| 字符  |\n+-------+\n")
+}
+
+fn test_table_styled_cell_is_padded_by_width() -> bool {
+    var t = ochre::new_table()
+    ochre::add_column(&mut t, &b("State"), Align::Left)
+    ochre::add_column(&mut t, &b("N"), Align::Right)
+    ochre::add_row(&mut t)
+    ochre::add_cell_str(&mut t, "\x1b[32mok\x1b[0m")
+    ochre::add_cell_str(&mut t, "\x1b[1m7\x1b[0m")
+    t.border = Border::Ascii
+    return table_is(&t, "+-------+---+\n| State | N |\n+-------+---+\n| \x1b[32mok\x1b[0m    | \x1b[1m7\x1b[0m |\n+-------+---+\n")
+}
+
+fn test_table_closes_a_style_a_cell_leaves_open() -> bool {
+    var t = one_column("State", "\x1b[31mbad")
+    t.border = Border::Ascii
+    return table_is(&t, "+-------+\n| State |\n+-------+\n| \x1b[31mbad\x1b[0m   |\n+-------+\n")
+}
+
+fn test_table_style_spanning_cell_lines() -> bool {
+    var t = one_column("T", "\x1b[1maa bb\x1b[0m")
+    let ok = ochre::set_limit(&mut t, 0, 2, Overflow::Wrap)
+    t.border = Border::Ascii
+    return ok && table_is(&t, "+----+\n| T  |\n+----+\n| \x1b[1maa\x1b[0m |\n| \x1b[1mbb\x1b[0m |\n+----+\n")
+}
+
+fn test_table_colour_styles_header_and_border() -> bool {
+    var t = one_column("H", "x")
+    t.color = true
+    return table_is(&t, "\x1b[2m┌───┐\x1b[0m\n\x1b[2m│\x1b[0m \x1b[1mH\x1b[0m \x1b[2m│\x1b[0m\n\x1b[2m├───┤\x1b[0m\n\x1b[2m│\x1b[0m x \x1b[2m│\x1b[0m\n\x1b[2m└───┘\x1b[0m\n")
+}
+
+fn test_table_colour_with_custom_styles() -> bool {
+    var t = one_column("H", "x")
+    t.color = true
+    t.header_style = ochre::fg(ochre::style(), Color::Cyan)
+    t.border_style = ochre::style()
+    t.border = Border::Ascii
+    return table_is(&t, "+---+\n| \x1b[36mH\x1b[0m |\n+---+\n| x |\n+---+\n")
+}
+
+fn test_table_colour_plain_border() -> bool {
+    var t = fruit()
+    t.color = true
+    t.border = Border::Plain
+    return table_is(&t, "\x1b[1mName\x1b[0m   \x1b[1mQty\x1b[0m\napple    3\nkiwi    12\n")
+}
+
+fn test_table_colour_off_by_default_and_never_in_markdown() -> bool {
+    var t = one_column("H", "x")
+    let off = table_is(&t, "┌───┐\n│ H │\n├───┤\n│ x │\n└───┘\n")
+    t.color = true
+    t.border = Border::Markdown
+    return off && table_is(&t, "| H   |\n| --- |\n| x   |\n")
+}
+
+fn test_table_markdown_escapes_pipes_and_line_feeds() -> bool {
+    var t = one_column("a|b", "x | y\nz")
+    t.border = Border::Markdown
+    return table_is(&t, "| a\\|b        |\n| ----------- |\n| x \\| y<br>z |\n")
+}
+
+fn test_table_markdown_alignment_row() -> bool {
+    var t = ochre::new_table()
+    ochre::add_column(&mut t, &b("L"), Align::Left)
+    ochre::add_column(&mut t, &b("R"), Align::Right)
+    ochre::add_column(&mut t, &b("C"), Align::Center)
+    ochre::add_column(&mut t, &b("Wide one"), Align::Center)
+    t.border = Border::Markdown
+    return table_is(&t, "| L   |   R |  C  | Wide one |\n| --- | --: | :-: | :------: |\n")
+}
+
+fn test_table_plain_has_no_trailing_spaces() -> bool {
+    var t = ochre::new_table()
+    ochre::add_column(&mut t, &b("A"), Align::Left)
+    ochre::add_column(&mut t, &b("Description"), Align::Left)
+    ochre::add_row(&mut t)
+    ochre::add_cell_str(&mut t, "x")
+    ochre::add_cell_str(&mut t, "short")
+    ochre::add_row(&mut t)
+    ochre::add_cell_str(&mut t, "yy")
+    ochre::add_row(&mut t)
+    t.border = Border::Plain
+    return table_is(&t, "A   Description\nx   short\nyy\n\n")
+}
+
+fn test_table_empty_column() -> bool {
+    var t = ochre::new_table()
+    ochre::add_column(&mut t, &b(""), Align::Left)
+    ochre::add_row(&mut t)
+    ochre::add_cell_str(&mut t, "")
+    let unicode = table_is(&t, "┌──┐\n│  │\n├──┤\n│  │\n└──┘\n")
+    t.border = Border::Markdown
+    return unicode && table_is(&t, "|     |\n| --- |\n|     |\n")
+}
+
+fn test_table_cell_tabs_are_expanded() -> bool {
+    var t = one_column("T", "a\tb")
+    t.border = Border::Ascii
+    return table_is(&t, "+-----------+\n| T         |\n+-----------+\n| a       b |\n+-----------+\n")
+}
+
+fn test_table_cell_helpers() -> bool {
+    var t = ochre::new_table()
+    ochre::add_cell(&mut t, &b("raw"))
+    ochre::add_cell_str(&mut t, "text")
+    ochre::add_cell_i64(&mut t, -42)
+    ochre::add_cell_i64(&mut t, 9223372036854775807)
+    t.border = Border::Plain
+    t.show_header = false
+    return table_is(&t, "raw  text  -42  9223372036854775807\n")
+}
+
+fn test_table_render_appends_and_repeats() -> bool {
+    var t = one_column("H", "x")
+    t.border = Border::Plain
+    var out = b("# ")
+    let a = ochre::render_table(&t, &mut out)
+    let c = ochre::render_table(&t, &mut out)
+    return a && c && same(&out, "# H\nx\nH\nx\n")
+}
+
+fn test_table_invalid_utf8_cell() -> bool {
+    var cell: bytes = seq_new()
+    push(cell, 255)
+    push(cell, 'a')
+    var t = ochre::new_table()
+    ochre::add_column(&mut t, &b("Hd"), Align::Right)
+    ochre::add_row(&mut t)
+    ochre::add_cell(&mut t, &cell)
+    ochre::add_row(&mut t)
+    ochre::add_cell_str(&mut t, "abc")
+    t.border = Border::Plain
+    var out: bytes = seq_new()
+    let ok = ochre::render_table(&t, &mut out)
+    // " Hd\n" then " " 0xFF "a" "\n" then "abc\n".
+    return ok && len(out) == 12 && out[4] == ' ' && out[5] == 255 && out[6] == 'a' && out[7] == '\n'
+}
+
+fn test_is_numeric_accepts() -> bool {
+    return ochre::is_numeric(&b("0")) && ochre::is_numeric(&b("12")) && ochre::is_numeric(&b("-3.5")) && ochre::is_numeric(&b("+7")) &&
+        ochre::is_numeric(&b("1,234,567")) && ochre::is_numeric(&b("1_000")) && ochre::is_numeric(&b("50%")) && ochre::is_numeric(&b("99.5%")) &&
+        ochre::is_numeric(&b(" 42 ")) && ochre::is_numeric(&b("\x1b[31m-12\x1b[0m")) && ochre::is_numeric(&b("007"))
+}
+
+fn test_is_numeric_rejects() -> bool {
+    return !ochre::is_numeric(&b("")) && !ochre::is_numeric(&b(" ")) && !ochre::is_numeric(&b("abc")) && !ochre::is_numeric(&b("1.2.3")) &&
+        !ochre::is_numeric(&b("-")) && !ochre::is_numeric(&b(".5")) && !ochre::is_numeric(&b("5.")) && !ochre::is_numeric(&b("1e5")) &&
+        !ochre::is_numeric(&b("12 34")) && !ochre::is_numeric(&b("1,,2")) && !ochre::is_numeric(&b("12%%")) && !ochre::is_numeric(&b("12,")) &&
+        !ochre::is_numeric(&b("--1")) && !ochre::is_numeric(&b("1-")) && !ochre::is_numeric(&b("%")) && !ochre::is_numeric(&b("12%3")) &&
+        !ochre::is_numeric(&b("1 %")) && !ochre::is_numeric(&b("\x1b[1m")) && !ochre::is_numeric(&b("１２"))
+}
+
+fn test_table_align_numbers() -> bool {
+    var t = ochre::new_table()
+    ochre::add_column(&mut t, &b("Name"), Align::Left)
+    ochre::add_column(&mut t, &b("Size"), Align::Left)
+    ochre::add_column(&mut t, &b("Share"), Align::Left)
+    ochre::add_column(&mut t, &b("Mixed"), Align::Left)
+    ochre::add_column(&mut t, &b("None"), Align::Left)
+    ochre::add_row(&mut t)
+    ochre::add_cell_str(&mut t, "a")
+    ochre::add_cell_str(&mut t, "1,024")
+    ochre::add_cell_str(&mut t, "7%")
+    ochre::add_cell_str(&mut t, "12")
+    ochre::add_row(&mut t)
+    ochre::add_cell_str(&mut t, "b")
+    ochre::add_cell_str(&mut t, "")
+    ochre::add_cell_str(&mut t, "100%")
+    ochre::add_cell_str(&mut t, "n/a")
+    ochre::add_row(&mut t)
+    ochre::add_cell_str(&mut t, "c")
+    ochre::add_cell_str(&mut t, "8")
+    ochre::align_numbers(&mut t)
+    t.border = Border::Plain
+    return table_is(&t, "Name   Size  Share  Mixed  None\na     1,024     7%  12\nb             100%  n/a\nc         8\n")
+}
+
+fn test_table_align_numbers_on_an_empty_table() -> bool {
+    var t = ochre::new_table()
+    ochre::align_numbers(&mut t)
+    ochre::add_column(&mut t, &b("A"), Align::Center)
+    ochre::align_numbers(&mut t)
+    t.border = Border::Markdown
+    return table_is(&t, "|  A  |\n| :-: |\n")
+}
+
+// ---------------------------------------------------------------------------
+// Sizes, counts, durations and rates
+// ---------------------------------------------------------------------------
+
+fn test_size_bytes() -> bool {
+    return size_is(0, "0 B") && size_is(1, "1 B") && size_is(1023, "1023 B")
+}
+
+fn test_size_binary_units() -> bool {
+    return size_is(1024, "1.0 KiB") && size_is(1536, "1.5 KiB") && size_is(1048576, "1.0 MiB") && size_is(1073741824, "1.0 GiB") &&
+        size_is(1099511627776, "1.0 TiB") && size_is(1125899906842624, "1.0 PiB") && size_is(1152921504606846976, "1.0 EiB")
+}
+
+fn test_size_rounds_to_the_nearest_tenth() -> bool {
+    // 1.25 MiB rounds up, just under it rounds down; 1075 B is 1.0498 KiB.
+    return size_is(1310720, "1.3 MiB") && size_is(1310719, "1.2 MiB") && size_is(1075, "1.0 KiB") && size_is(1076, "1.1 KiB") && size_is(1289748, "1.2 MiB")
+}
+
+fn test_size_rounding_carries_into_the_next_unit() -> bool {
+    return size_is(1048575, "1.0 MiB") && size_is(1047552, "1023.0 KiB") && size_is(1048524, "1023.9 KiB") && size_is(1048525, "1.0 MiB") && size_is(1073741823, "1.0 GiB")
+}
+
+fn test_size_largest_and_negative() -> bool {
+    let lowest: i64 = -9223372036854775807
+    return size_is(9223372036854775807, "8.0 EiB") && size_is(-1, "-1 B") && size_is(-1536, "-1.5 KiB") && size_is(lowest - 1, "-8.0 EiB")
+}
+
+fn test_count_units() -> bool {
+    return count_is(0, "0") && count_is(999, "999") && count_is(1000, "1.0k") && count_is(1500, "1.5k") && count_is(1234567, "1.2M") &&
+        count_is(1000000000, "1.0G") && count_is(1000000000000, "1.0T") && count_is(1000000000000000, "1.0P") && count_is(1000000000000000000, "1.0E")
+}
+
+fn test_count_rounding() -> bool {
+    return count_is(1049, "1.0k") && count_is(1050, "1.1k") && count_is(999949, "999.9k") && count_is(999950, "1.0M") && count_is(999999, "1.0M")
+}
+
+fn test_count_largest_and_negative() -> bool {
+    let lowest: i64 = -9223372036854775807
+    return count_is(9223372036854775807, "9.2E") && count_is(-1, "-1") && count_is(-2500, "-2.5k") && count_is(lowest - 1, "-9.2E")
+}
+
+fn test_duration_milliseconds_and_seconds() -> bool {
+    return duration_is(0, "0ms") && duration_is(1, "1ms") && duration_is(999, "999ms") && duration_is(1000, "1.0s") &&
+        duration_is(1250, "1.2s") && duration_is(9999, "9.9s") && duration_is(10000, "10s") && duration_is(59999, "59s")
+}
+
+fn test_duration_minutes_hours_days() -> bool {
+    return duration_is(60000, "1m00s") && duration_is(125000, "2m05s") && duration_is(3599999, "59m59s") && duration_is(3600000, "1h00m") &&
+        duration_is(86399999, "23h59m") && duration_is(86400000, "1d00h") && duration_is(8658000000, "100d05h")
+}
+
+fn test_duration_negative_and_largest() -> bool {
+    let lowest: i64 = -9223372036854775807
+    return duration_is(-1, "0ms") && duration_is(lowest - 1, "0ms") && duration_is(9223372036854775807, "106751991167d07h")
+}
+
+fn test_clock() -> bool {
+    return clock_is(0, "0:00") && clock_is(999, "0:00") && clock_is(3000, "0:03") && clock_is(59999, "0:59") && clock_is(60000, "1:00") &&
+        clock_is(3599000, "59:59") && clock_is(3600000, "1:00:00") && clock_is(3661000, "1:01:01") && clock_is(360000000, "100:00:00")
+}
+
+fn test_clock_negative_and_largest() -> bool {
+    return clock_is(-1, "0:00") && clock_is(-9223372036854775807, "0:00") && clock_is(9223372036854775807, "2562047788015:12:55")
+}
+
+fn test_rate_bytes() -> bool {
+    return rate_is(1258291, 1000, true, "1.2 MiB/s") && rate_is(1024, 2000, true, "512 B/s") && rate_is(0, 1000, true, "0 B/s") && rate_is(524288, 500, true, "1.0 MiB/s")
+}
+
+fn test_rate_counts() -> bool {
+    return rate_is(5, 10000, false, "0.5/s") && rate_is(12, 1000, false, "12.0/s") && rate_is(9999, 10000, false, "999.9/s") &&
+        rate_is(1000, 1000, false, "1.0k/s") && rate_is(1200000, 1000, false, "1.2M/s") && rate_is(0, 5, false, "0.0/s")
+}
+
+fn test_rate_unknown() -> bool {
+    return rate_is(100, 0, true, "-- B/s") && rate_is(100, -5, false, "--/s") && rate_is(-1, 1000, true, "-- B/s") && rate_is(-1, 1000, false, "--/s")
+}
+
+fn test_rate_huge_values_do_not_trap() -> bool {
+    return rate_is(9223372036854775807, 1, true, "8.0 EiB/s") && rate_is(9223372036854775807, 1, false, "9.2E/s") && rate_is(1, 9223372036854775807, true, "0 B/s")
+}
+
+// ---------------------------------------------------------------------------
+// Progress and status lines
+// ---------------------------------------------------------------------------
+
+fn test_bar_ascii() -> bool {
+    return bar_is(0, 100, 12, BarChars::Ascii, "[----------]") && bar_is(50, 100, 12, BarChars::Ascii, "[#####-----]") &&
+        bar_is(100, 100, 12, BarChars::Ascii, "[##########]") && bar_is(25, 100, 12, BarChars::Ascii, "[##--------]")
+}
+
+fn test_bar_rounds_down() -> bool {
+    return bar_is(99, 100, 12, BarChars::Ascii, "[#########-]") && bar_is(9, 100, 12, BarChars::Ascii, "[----------]") && bar_is(10, 100, 12, BarChars::Ascii, "[#---------]")
+}
+
+fn test_bar_over_and_under() -> bool {
+    return bar_is(150, 100, 12, BarChars::Ascii, "[##########]") && bar_is(-5, 100, 12, BarChars::Ascii, "[----------]") &&
+        bar_is(5, 0, 12, BarChars::Ascii, "[----------]") && bar_is(5, -10, 12, BarChars::Ascii, "[----------]")
+}
+
+fn test_bar_tiny_widths() -> bool {
+    return bar_is(1, 1, 0, BarChars::Ascii, "[]") && bar_is(1, 1, 1, BarChars::Ascii, "[]") && bar_is(1, 1, 2, BarChars::Ascii, "[]") &&
+        bar_is(1, 1, 3, BarChars::Ascii, "[#]") && bar_is(1, 2, 3, BarChars::Ascii, "[-]") && bar_is(1, 1, -8, BarChars::Smooth, "||")
+}
+
+fn test_bar_blocks() -> bool {
+    return bar_is(5, 10, 10, BarChars::Blocks, "█████░░░░░") && bar_is(0, 10, 4, BarChars::Blocks, "░░░░") &&
+        bar_is(10, 10, 4, BarChars::Blocks, "████") && bar_is(1, 1, 0, BarChars::Blocks, "") && bar_is(1, 1, 1, BarChars::Blocks, "█")
+}
+
+fn test_bar_smooth_eighths() -> bool {
+    // Four cells are 32 eighths.
+    return bar_is(0, 32, 6, BarChars::Smooth, "|    |") && bar_is(1, 32, 6, BarChars::Smooth, "|▏   |") && bar_is(2, 32, 6, BarChars::Smooth, "|▎   |") &&
+        bar_is(3, 32, 6, BarChars::Smooth, "|▍   |") && bar_is(4, 32, 6, BarChars::Smooth, "|▌   |") && bar_is(5, 32, 6, BarChars::Smooth, "|▋   |") &&
+        bar_is(6, 32, 6, BarChars::Smooth, "|▊   |") && bar_is(7, 32, 6, BarChars::Smooth, "|▉   |") && bar_is(8, 32, 6, BarChars::Smooth, "|█   |")
+}
+
+fn test_bar_smooth_partial_and_full() -> bool {
+    return bar_is(13, 32, 6, BarChars::Smooth, "|█▋  |") && bar_is(31, 32, 6, BarChars::Smooth, "|███▉|") && bar_is(32, 32, 6, BarChars::Smooth, "|████|") &&
+        bar_is(1, 3, 6, BarChars::Smooth, "|█▎  |")
+}
+
+fn test_bar_is_exactly_as_wide_as_asked() -> bool {
+    for cols in 2..40 {
+        for done in 0..12 {
+            var a: bytes = seq_new()
+            var c: bytes = seq_new()
+            var d: bytes = seq_new()
+            var e: bytes = seq_new()
+            let ok = ochre::append_bar(&mut a, done as i64, 11, cols, BarChars::Ascii) && ochre::append_bar(&mut c, done as i64, 11, cols, BarChars::Blocks) &&
+                ochre::append_bar(&mut d, done as i64, 11, cols, BarChars::Smooth) && ochre::append_bar_unknown(&mut e, done as i64, cols, BarChars::Blocks)
+            if !ok || ochre::width(&a) != cols || ochre::width(&c) != cols || ochre::width(&d) != cols || ochre::width(&e) != cols {
+                print(cols)
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn test_bar_huge_counts() -> bool {
+    return bar_is(4611686018427387903, 9223372036854775807, 12, BarChars::Ascii, "[####------]") &&
+        bar_is(9223372036854775806, 9223372036854775807, 12, BarChars::Ascii, "[#########-]") &&
+        bar_is(9223372036854775807, 9223372036854775807, 12, BarChars::Ascii, "[##########]") &&
+        bar_is(9223372036854775807, 1, 12, BarChars::Ascii, "[##########]")
+}
+
+fn test_bar_widest() -> bool {
+    var out: bytes = seq_new()
+    let ok = ochre::append_bar(&mut out, 1, 2, 2147483647, BarChars::Ascii)
+    return ok && len(out) == 65535 && out[0] == '[' && out[32766] == '#' && out[32767] == '-' && out[65534] == ']'
+}
+
+fn test_bar_unknown_moves_back_and_forth() -> bool {
+    // Eight cells: a segment of two travels six cells and back.
+    return unknown_is(0, 10, BarChars::Ascii, "[##------]") && unknown_is(1, 10, BarChars::Ascii, "[-##-----]") &&
+        unknown_is(3, 10, BarChars::Ascii, "[---##---]") && unknown_is(6, 10, BarChars::Ascii, "[------##]") &&
+        unknown_is(7, 10, BarChars::Ascii, "[-----##-]") && unknown_is(11, 10, BarChars::Ascii, "[-##-----]") &&
+        unknown_is(12, 10, BarChars::Ascii, "[##------]")
+}
+
+fn test_bar_unknown_any_tick() -> bool {
+    let lowest: i64 = -9223372036854775807
+    var a: bytes = seq_new()
+    var c: bytes = seq_new()
+    let ok = ochre::append_bar_unknown(&mut a, lowest - 1, 10, BarChars::Ascii) && ochre::append_bar_unknown(&mut c, 9223372036854775807, 10, BarChars::Ascii)
+    return ok && unknown_is(-1, 10, BarChars::Ascii, "[-##-----]") && unknown_is(-12, 10, BarChars::Ascii, "[##------]") && len(a) == 10 && len(c) == 10
+}
+
+fn test_bar_unknown_styles_and_small_widths() -> bool {
+    return unknown_is(2, 8, BarChars::Blocks, "░░██░░░░") && unknown_is(2, 10, BarChars::Smooth, "|  ██    |") &&
+        unknown_is(5, 3, BarChars::Ascii, "[#]") && unknown_is(5, 2, BarChars::Ascii, "[]") && unknown_is(1, 4, BarChars::Ascii, "[-#]") && unknown_is(0, 0, BarChars::Blocks, "")
+}
+
+fn test_percent() -> bool {
+    return percent_is(0, 100, "  0%") && percent_is(5, 100, "  5%") && percent_is(50, 100, " 50%") && percent_is(100, 100, "100%") && percent_is(1, 3, " 33%") && percent_is(2, 3, " 66%")
+}
+
+fn test_percent_rounds_down() -> bool {
+    return percent_is(999, 1000, " 99%") && percent_is(1, 1000, "  0%") && percent_is(9223372036854775806, 9223372036854775807, " 99%")
+}
+
+fn test_percent_over_under_and_unknown() -> bool {
+    return percent_is(150, 100, "150%") && percent_is(999, 100, "999%") && percent_is(1000, 100, "999%") && percent_is(9223372036854775807, 1, "999%") &&
+        percent_is(-5, 100, "  0%") && percent_is(5, 0, " --%") && percent_is(5, -1, " --%")
+}
+
+fn test_spinner_line() -> bool {
+    return spinner_is(Spinner::Line, 0, "|") && spinner_is(Spinner::Line, 1, "/") && spinner_is(Spinner::Line, 2, "-") && spinner_is(Spinner::Line, 3, "\\") && spinner_is(Spinner::Line, 4, "|")
+}
+
+fn test_spinner_dots_and_circle() -> bool {
+    return spinner_is(Spinner::Dots, 0, "⠋") && spinner_is(Spinner::Dots, 1, "⠙") && spinner_is(Spinner::Dots, 9, "⠏") && spinner_is(Spinner::Dots, 10, "⠋") &&
+        spinner_is(Spinner::Circle, 0, "◐") && spinner_is(Spinner::Circle, 1, "◓") && spinner_is(Spinner::Circle, 2, "◑") && spinner_is(Spinner::Circle, 3, "◒")
+}
+
+fn test_spinner_any_index() -> bool {
+    let lowest: i64 = -9223372036854775807
+    return spinner_is(Spinner::Line, -1, "\\") && spinner_is(Spinner::Line, -4, "|") && spinner_is(Spinner::Dots, -1, "⠏") &&
+        spinner_is(Spinner::Line, lowest - 1, "|") && spinner_is(Spinner::Line, 9223372036854775807, "\\") && spinner_is(Spinner::Dots, 9223372036854775807, "⠧")
+}
+
+fn test_spinner_frames_are_one_column() -> bool {
+    if ochre::spinner_frames(Spinner::Line) != 4 || ochre::spinner_frames(Spinner::Dots) != 10 || ochre::spinner_frames(Spinner::Circle) != 4 {
+        return false
+    }
+    for k in 0..10 {
+        var a: bytes = seq_new()
+        var c: bytes = seq_new()
+        var d: bytes = seq_new()
+        ochre::append_spinner(&mut a, Spinner::Line, k as i64)
+        ochre::append_spinner(&mut c, Spinner::Dots, k as i64)
+        ochre::append_spinner(&mut d, Spinner::Circle, k as i64)
+        if ochre::width(&a) != 1 || ochre::width(&c) != 1 || ochre::width(&d) != 1 {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_progress_default_line() -> bool {
+    return progress_is(50, 100, 3000, ochre::progress_options(), "[##########----------]  50%  50/100 ETA 0:03")
+}
+
+fn test_progress_at_zero() -> bool {
+    return progress_is(0, 100, 0, ochre::progress_options(), "[--------------------]   0%   0/100 ETA --:--") &&
+        progress_is(0, 100, 5000, ochre::progress_options(), "[--------------------]   0%   0/100 ETA --:--")
+}
+
+fn test_progress_at_one_hundred() -> bool {
+    return progress_is(100, 100, 6000, ochre::progress_options(), "[####################] 100% 100/100 ETA 0:00")
+}
+
+fn test_progress_over_one_hundred() -> bool {
+    return progress_is(150, 100, 6000, ochre::progress_options(), "[####################] 150% 150/100 ETA 0:00") &&
+        progress_is(1234, 100, 6000, ochre::progress_options(), "[####################] 999% 1234/100 ETA 0:00")
+}
+
+fn test_progress_unknown_total() -> bool {
+    // 250 ms is tick 2: a five-cell segment starting at cell 2 of 20.
+    return progress_is(42, 0, 250, ochre::progress_options(), "[--#####-------------]  --% 42 ETA --:--") &&
+        progress_is(42, -1, 0, ochre::progress_options(), "[#####---------------]  --% 42 ETA --:--")
+}
+
+fn test_progress_bytes_with_rate() -> bool {
+    var o = ochre::progress_options()
+    o.bar_columns = 12
+    o.as_bytes = true
+    o.rate = true
+    return progress_is(524288, 1048576, 1000, o, "[#####-----]  50%  512/1024 KiB 512.0 KiB/s ETA 0:01") &&
+        progress_is(536870912, 1073741824, 427000, o, "[#####-----]  50%  512/1024 MiB 1.2 MiB/s ETA 7:07")
+}
+
+fn test_progress_bytes_count_units() -> bool {
+    var o = no_pieces()
+    o.count = true
+    o.as_bytes = true
+    return progress_is(13107200, 52428800, 0, o, "12.5/50.0 MiB") && progress_is(0, 52428800, 0, o, " 0.0/50.0 MiB") &&
+        progress_is(500, 1000, 0, o, " 500/1000 B") && progress_is(3, 9, 0, o, "3/9 B") && progress_is(1023, 10240, 0, o, " 0.9/10.0 KiB") &&
+        progress_is(104857600, 104857600, 0, o, "100/100 MiB")
+}
+
+fn test_progress_bytes_done_is_rounded_down() -> bool {
+    var o = no_pieces()
+    o.count = true
+    o.as_bytes = true
+    // One byte short of the total must not read as complete.
+    return progress_is(1048575, 1048576, 0, o, "1023/1024 KiB") && progress_is(52428799, 52428800, 0, o, "49.9/50.0 MiB")
+}
+
+fn test_progress_bytes_unknown_total_and_overrun() -> bool {
+    var o = no_pieces()
+    o.count = true
+    o.as_bytes = true
+    return progress_is(1536, 0, 0, o, "1.5 KiB") && progress_is(-9, 0, 0, o, "0 B") && progress_is(3145728, 1048576, 0, o, "3072/1024 KiB") &&
+        progress_is(9223372036854775807, 9223372036854775807, 0, o, "8192/8192 PiB")
+}
+
+fn test_progress_count_is_padded_to_the_total() -> bool {
+    var o = no_pieces()
+    o.count = true
+    return progress_is(7, 1000, 0, o, "   7/1000") && progress_is(1000, 1000, 0, o, "1000/1000") && progress_is(-3, 10, 0, o, " 0/10") && progress_is(12345, 10, 0, o, "12345/10")
+}
+
+fn test_progress_single_pieces() -> bool {
+    var p = no_pieces()
+    p.percent = true
+    var e = no_pieces()
+    e.elapsed = true
+    var r = no_pieces()
+    r.rate = true
+    var t = no_pieces()
+    t.eta = true
+    return progress_is(1, 2, 65000, p, " 50%") && progress_is(1, 2, 65000, e, "1:05") && progress_is(30, 60, 2000, r, "15.0/s") && progress_is(1, 4, 1000, t, "ETA 0:03")
+}
+
+fn test_progress_no_pieces_is_empty() -> bool {
+    return progress_is(1, 2, 3, no_pieces(), "")
+}
+
+fn test_progress_every_piece() -> bool {
+    var o = ochre::progress_options()
+    o.bar_columns = 10
+    o.chars = BarChars::Smooth
+    o.rate = true
+    o.elapsed = true
+    return progress_is(45, 100, 9000, o, "|███▌    |  45%  45/100 5.0/s ETA 0:11 0:09")
+}
+
+fn test_progress_blocks_bar() -> bool {
+    var o = no_pieces()
+    o.bar = true
+    o.bar_columns = 8
+    o.chars = BarChars::Blocks
+    return progress_is(3, 4, 0, o, "██████░░") && progress_is(3, 0, 300, o, "░░░██░░░")
+}
+
+fn test_progress_eta() -> bool {
+    var o = no_pieces()
+    o.eta = true
+    // Rounded up to a second; an hour and more as H:MM:SS.
+    return progress_is(1, 3, 1000, o, "ETA 0:02") && progress_is(2, 3, 1001, o, "ETA 0:01") && progress_is(1, 3601, 1000, o, "ETA 1:00:00") &&
+        progress_is(1, 9223372036854775807, 9223372036854775807, o, "ETA 2562047788015215:30:07")
+}
+
+fn test_progress_negative_elapsed_is_zero() -> bool {
+    var o = no_pieces()
+    o.elapsed = true
+    o.rate = true
+    o.eta = true
+    return progress_is(5, 10, -100, o, "--/s ETA --:-- 0:00")
+}
+
+fn test_progress_appends() -> bool {
+    var out = b("copy ")
+    var o = no_pieces()
+    o.percent = true
+    let ok = ochre::append_progress(&mut out, 1, 4, 0, o)
+    return ok && same(&out, "copy  25%")
+}
+
+fn test_control_sequences() -> bool {
+    var out: bytes = seq_new()
+    ochre::append_clear_line(&mut out)
+    push(out, '|')
+    ochre::append_hide_cursor(&mut out)
+    push(out, '|')
+    ochre::append_show_cursor(&mut out)
+    push(out, '|')
+    ochre::append_clear_below(&mut out)
+    return same(&out, "\r\x1b[2K|\x1b[?25l|\x1b[?25h|\x1b[J")
+}
+
+fn test_cursor_up_and_down() -> bool {
+    var out: bytes = seq_new()
+    ochre::append_cursor_up(&mut out, 3)
+    ochre::append_cursor_down(&mut out, 1)
+    ochre::append_cursor_up(&mut out, 0)
+    ochre::append_cursor_up(&mut out, -1)
+    ochre::append_cursor_down(&mut out, 0)
+    ochre::append_cursor_down(&mut out, -2147483647)
+    ochre::append_cursor_up(&mut out, 2147483647)
+    ochre::append_cursor_down(&mut out, 65536)
+    return same(&out, "\x1b[3A\x1b[1B\x1b[65535A\x1b[65535B")
+}
+
+fn test_control_sequences_take_no_columns() -> bool {
+    var out: bytes = seq_new()
+    ochre::append_clear_line(&mut out)
+    ochre::append_hide_cursor(&mut out)
+    ochre::append_cursor_up(&mut out, 12)
+    ochre::append_clear_below(&mut out)
+    ochre::append_show_cursor(&mut out)
+    var plain: bytes = seq_new()
+    ochre::strip_ansi(&out, &mut plain)
+    return ochre::width(&out) == 0 && same(&plain, "\r")
+}
+
+// ---------------------------------------------------------------------------
+// Trees, key-value lists, rules and boxes
+// ---------------------------------------------------------------------------
+
+fn prefix_is(a: i32, c: i32, d: i32, ascii: bool, want: &str) -> bool {
+    // Each of a, c, d is 0 (not last), 1 (last) or -1 (absent).
+    var lasts: [bool] = seq_new()
+    if a >= 0 {
+        push(lasts, a == 1)
+    }
+    if c >= 0 {
+        push(lasts, c == 1)
+    }
+    if d >= 0 {
+        push(lasts, d == 1)
+    }
+    var out: bytes = seq_new()
+    ochre::append_tree_prefix(&mut out, &lasts, ascii)
+    return same(&out, want)
+}
+
+fn test_tree_prefix() -> bool {
+    return prefix_is(-1, -1, -1, false, "") && prefix_is(0, -1, -1, false, "├── ") && prefix_is(1, -1, -1, false, "└── ") &&
+        prefix_is(0, 1, -1, false, "│   └── ") && prefix_is(1, 0, -1, false, "    ├── ") && prefix_is(0, 1, 0, false, "│       ├── ")
+}
+
+fn test_tree_prefix_ascii() -> bool {
+    return prefix_is(-1, -1, -1, true, "") && prefix_is(0, -1, -1, true, "|-- ") && prefix_is(1, -1, -1, true, "`-- ") &&
+        prefix_is(0, 1, -1, true, "|   `-- ") && prefix_is(1, 0, 0, true, "    |   |-- ")
+}
+
+fn depths4(a: i32, c: i32, d: i32, e: i32) -> [i32] {
+    var v: [i32] = seq_new()
+    push(v, a)
+    push(v, c)
+    push(v, d)
+    push(v, e)
+    return v
+}
+
+fn test_tree_simple() -> bool {
+    let d = depths4(0, 1, 2, 1)
+    return tree_is(&d, "root,a,b,c", false, "root\n├── a\n│   └── b\n└── c\n")
+}
+
+fn test_tree_ascii() -> bool {
+    let d = depths4(0, 1, 2, 1)
+    return tree_is(&d, "root,a,b,c", true, "root\n|-- a\n|   `-- b\n`-- c\n")
+}
+
+fn test_tree_last_child_with_children() -> bool {
+    let d = depths4(0, 1, 2, 2)
+    return tree_is(&d, "root,a,b,c", false, "root\n└── a\n    ├── b\n    └── c\n")
+}
+
+fn test_tree_deep_chain() -> bool {
+    let d = depths4(0, 1, 2, 3)
+    return tree_is(&d, "a,b,c,d", false, "a\n└── b\n    └── c\n        └── d\n")
+}
+
+fn test_tree_several_roots() -> bool {
+    let d = depths4(0, 1, 0, 1)
+    return tree_is(&d, "a,b,c,d", false, "a\n└── b\nc\n└── d\n")
+}
+
+fn test_tree_larger() -> bool {
+    var d: [i32] = seq_new()
+    push(d, 0)
+    push(d, 1)
+    push(d, 2)
+    push(d, 2)
+    push(d, 1)
+    push(d, 2)
+    push(d, 3)
+    push(d, 1)
+    return tree_is(&d, "ochre,src,ochre.cave,x,tests,t,deep,README.md", false, "ochre\n├── src\n│   ├── ochre.cave\n│   └── x\n├── tests\n│   └── t\n│       └── deep\n└── README.md\n")
+}
+
+fn test_tree_depth_jump_is_one_level() -> bool {
+    let d = depths4(0, 5, 9, 1)
+    return tree_is(&d, "a,b,c,d", false, "a\n├── b\n│   └── c\n└── d\n")
+}
+
+fn test_tree_negative_and_first_depth_are_zero() -> bool {
+    let d = depths4(3, -2, 1, -2147483647)
+    return tree_is(&d, "a,b,c,d", false, "a\nb\n└── c\nd\n")
+}
+
+fn test_tree_label_of_several_lines() -> bool {
+    let d = depths4(0, 1, 2, 1)
+    return tree_is(&d, "root;more,a;a2,b;b2,c;c2", false, "root\nmore\n├── a\n│   a2\n│   └── b\n│       b2\n└── c\n    c2\n")
+}
+
+fn test_tree_empty_and_mismatched() -> bool {
+    let none: [i32] = seq_new()
+    let d = depths4(0, 1, 1, 1)
+    var one: [i32] = seq_new()
+    push(one, 0)
+    return tree_is(&none, "x", false, "") && tree_is(&d, "a,b", false, "a\n└── b\n") && tree_is(&one, "a,b,c", false, "a\n")
+}
+
+fn test_tree_appends() -> bool {
+    var labels: [bytes] = seq_new()
+    push(labels, b("x"))
+    var d: [i32] = seq_new()
+    push(d, 0)
+    var out = b("tree:\n")
+    let ok = ochre::tree(&d, &labels, false, &mut out)
+    return ok && same(&out, "tree:\nx\n")
+}
+
+fn test_key_values() -> bool {
+    let k = list2("name", "version")
+    let v = list2("ochre", "0.1.0")
+    return kv_is(&k, &v, ": ", 0, "name   : ochre\nversion: 0.1.0\n") && kv_is(&k, &v, "  ", 0, "name     ochre\nversion  0.1.0\n")
+}
+
+fn test_key_values_wide_and_styled_keys() -> bool {
+    let k = list2("名前", "\x1b[1mid\x1b[0m")
+    let v = list2("a", "b")
+    return kv_is(&k, &v, " = ", 0, "名前 = a\n\x1b[1mid\x1b[0m   = b\n")
+}
+
+fn test_key_values_value_of_several_lines() -> bool {
+    let k = list2("a", "bcd")
+    let v = list2("one\ntwo", "x")
+    return kv_is(&k, &v, ": ", 0, "a  : one\n     two\nbcd: x\n")
+}
+
+fn test_key_values_wraps_values() -> bool {
+    let k = list2("key", "k2")
+    let v = list2("alpha beta gamma", "x")
+    return kv_is(&k, &v, ": ", 15, "key: alpha beta\n     gamma\nk2 : x\n") && kv_is(&k, &v, ": ", 3, "key: a\n     l\n     p\n     h\n     a\n     b\n     e\n     t\n     a\n     g\n     a\n     m\n     m\n     a\nk2 : x\n")
+}
+
+fn test_key_values_uneven_lists() -> bool {
+    let k = list2("a", "bb")
+    var one: [bytes] = seq_new()
+    push(one, b("x"))
+    return kv_is(&k, &one, "=", 0, "a =x\nbb=\n") && kv_is(&one, &k, "=", 0, "x=a\n =bb\n")
+}
+
+fn test_key_values_empty() -> bool {
+    let none: [bytes] = seq_new()
+    let e = list2("", "")
+    return kv_is(&none, &none, ": ", 0, "") && kv_is(&e, &e, ":", 0, ":\n:\n")
+}
+
+fn test_key_values_closes_a_style_left_open() -> bool {
+    let k = list2("a", "b")
+    let v = list2("\x1b[31mred", "plain")
+    return kv_is(&k, &v, " ", 0, "a \x1b[31mred\x1b[0m\nb plain\n")
+}
+
+fn test_rule() -> bool {
+    return rule_is(10, "", false, "──────────") && rule_is(10, "", true, "----------") && rule_is(0, "", false, "") && rule_is(-3, "x", false, "") && rule_is(1, "", true, "-")
+}
+
+fn test_rule_with_title() -> bool {
+    return rule_is(20, "Title", false, "── Title ───────────") && rule_is(20, "Title", true, "-- Title -----------") && rule_is(10, "Title", true, "-- Title -") && rule_is(9, "Title", true, "-- T... -")
+}
+
+fn test_rule_title_too_wide() -> bool {
+    return rule_is(10, "Long title here", false, "── Long… ─") && rule_is(10, "Long title here", true, "-- Lo... -")
+}
+
+fn test_rule_narrow_has_no_title() -> bool {
+    return rule_is(5, "Title", false, "─────") && rule_is(6, "ab", true, "-- a -") && rule_is(6, "a", true, "-- a -")
+}
+
+fn test_rule_title_width_is_display_width() -> bool {
+    var out: bytes = seq_new()
+    let ok = ochre::append_rule(&mut out, 30, &b("\x1b[1m中文\x1b[0m"), false)
+    return ok && ochre::width(&out) == 30 && rule_is(12, "中文", true, "-- 中文 ----") && rule_is(12, "two\nlines", true, "-- two -----")
+}
+
+fn test_rule_is_exactly_as_wide_as_asked() -> bool {
+    for cols in 0..40 {
+        var out: bytes = seq_new()
+        let ok = ochre::append_rule(&mut out, cols, &b("A somewhat long title"), false)
+        if !ok || ochre::width(&out) != cols {
+            print(cols)
+            return false
+        }
+    }
+    return true
+}
+
+fn test_boxed() -> bool {
+    return boxed_is("hello", 0, false, "┌───────┐\n│ hello │\n└───────┘\n") && boxed_is("hello", 0, true, "+-------+\n| hello |\n+-------+\n")
+}
+
+fn test_boxed_several_lines() -> bool {
+    return boxed_is("one\nthree\n\nx", 0, true, "+-------+\n| one   |\n| three |\n|       |\n| x     |\n+-------+\n")
+}
+
+fn test_boxed_wraps_to_the_width() -> bool {
+    return boxed_is("hello wide world", 9, false, "┌───────┐\n│ hello │\n│ wide  │\n│ world │\n└───────┘\n") && boxed_is("ab cd", 1, true, "+---+\n| a |\n| b |\n| c |\n| d |\n+---+\n")
+}
+
+fn test_boxed_empty() -> bool {
+    return boxed_is("", 0, false, "┌──┐\n│  │\n└──┘\n") && boxed_is("", 20, true, "+--+\n|  |\n+--+\n")
+}
+
+fn test_boxed_wide_and_styled_text() -> bool {
+    return boxed_is("中文\n\x1b[1mab\x1b[0mc", 0, true, "+------+\n| 中文 |\n| \x1b[1mab\x1b[0mc  |\n+------+\n") && boxed_is("\x1b[31mred", 0, true, "+-----+\n| \x1b[31mred\x1b[0m |\n+-----+\n")
+}
+
+fn test_boxed_is_never_wider_than_asked() -> bool {
+    let t = b("The quick brown fox jumps over the lazy dog.")
+    for cols in 5..50 {
+        var out: bytes = seq_new()
+        let ok = ochre::boxed(&t, cols, false, &mut out)
+        if !ok || ochre::width(&out) > cols {
+            print(cols)
+            return false
+        }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Colour conventions and the terminal
+// ---------------------------------------------------------------------------
+
+fn test_color_allowed_follows_the_terminal() -> bool {
+    return ochre::color_allowed(&env(""), true) && !ochre::color_allowed(&env(""), false) &&
+        ochre::color_allowed(&env("HOME=/root|TERM=xterm-256color|"), true) && !ochre::color_allowed(&env("HOME=/root|TERM=xterm-256color|"), false)
+}
+
+fn test_color_allowed_no_color() -> bool {
+    return !ochre::color_allowed(&env("NO_COLOR=1|"), true) && !ochre::color_allowed(&env("A=b|NO_COLOR=yes|TERM=xterm|"), true) &&
+        !ochre::color_allowed(&env("NO_COLOR=0|"), true) && !ochre::color_allowed(&env("NO_COLOR=1|FORCE_COLOR=1|"), true)
+}
+
+fn test_color_allowed_empty_no_color_is_ignored() -> bool {
+    return ochre::color_allowed(&env("NO_COLOR=|"), true) && !ochre::color_allowed(&env("NO_COLOR=|"), false)
+}
+
+fn test_color_allowed_forced() -> bool {
+    return ochre::color_allowed(&env("FORCE_COLOR=1|"), false) && ochre::color_allowed(&env("CLICOLOR_FORCE=1|"), false) &&
+        ochre::color_allowed(&env("TERM=dumb|FORCE_COLOR=3|"), false) && !ochre::color_allowed(&env("FORCE_COLOR=0|"), false) &&
+        !ochre::color_allowed(&env("FORCE_COLOR=|CLICOLOR_FORCE=0|"), false)
+}
+
+fn test_color_allowed_dumb_terminal() -> bool {
+    return !ochre::color_allowed(&env("TERM=dumb|"), true) && ochre::color_allowed(&env("TERM=dumber|"), true) && ochre::color_allowed(&env("XTERM=dumb|"), true)
+}
+
+fn test_color_allowed_matches_whole_names() -> bool {
+    return ochre::color_allowed(&env("NO_COLORS=1|XNO_COLOR=1|NO_COLOR|"), true) && !ochre::color_allowed(&env("FORCE_COLORS=1|"), false)
+}
+
+fn test_color_allowed_entry_without_final_nul() -> bool {
+    return !ochre::color_allowed(&env("A=1|NO_COLOR=1"), true) && !ochre::color_allowed(&env("TERM=dumb"), true)
+}
+
+fn test_detect_color_agrees_with_color_allowed() -> bool {
+    // Descriptor -1 is never a terminal.
+    var want = false
+    match fs::read_all("/proc/self/environ") {
+        Ok(block) => { want = ochre::color_allowed(&block, false) }
+        Err(e) => { }
+    }
+    return ochre::detect_color(-1) == want
+}
+
+fn test_terminal_columns_has_a_fallback() -> bool {
+    let cols = ochre::terminal_columns(80)
+    if fs::is_terminal(1) == 0 {
+        return cols == 80 && ochre::terminal_columns(-1) == -1
+    }
+    return cols > 0
+}
+
+fn test_limits() -> bool {
+    return ochre::max_columns() == 65535 && ochre::max_output() == 2147483647
+}
+
+// ---------------------------------------------------------------------------
+// Arbitrary bytes
+// ---------------------------------------------------------------------------
+
+// Pseudo-random text that is rich in the bytes the scanners care about:
+// ESC and the bytes that follow it, line feeds, tabs, spaces, UTF-8 lead
+// and continuation bytes and, with `raw`, bytes that are not valid UTF-8.
+fn noise(seed: i64, length: i32, raw: bool) -> bytes {
+    let pool = b("\x1b\x1b\x1b[[]];;mm0123456789?\\\x07\n\n\t   abcXYZ_^P(#")
+    var out: bytes = seq_new()
+    var x = seed
+    for i in 0..length {
+        x = (x * 1103515245 + 12345) & 2147483647
+        let r = (x / 65536) % 100
+        if r < 70 {
+            push(out, pool[(x / 256) % (len(pool) as i64)])
+        } else if r < 80 && raw {
+            push(out, (128 + (x / 256) % 128) as u8)
+        } else if r < 90 {
+            utf8(&mut out, (19968 + (x / 256) % 2000) as i32)
+        } else {
+            utf8(&mut out, (768 + (x / 256) % 112) as i32)
+        }
+    }
+    return out
+}
+
+fn test_arbitrary_bytes_scanning() -> bool {
+    // Stripping removes every ESC and, in valid UTF-8, changes no width.
+    // (Between the bytes of a broken character an escape sequence keeps
+    // them apart, so removing it can make a character of them.)
+    for k in 0..800 {
+        let raw = k % 2 == 1
+        let t = noise((k as i64) * 7919 + 1, 1 + k % 60, raw)
+        var plain: bytes = seq_new()
+        ochre::strip_ansi(&t, &mut plain)
+        for c in &plain {
+            if *c == 27 {
+                show(&t)
+                return false
+            }
+        }
+        if !raw && ochre::width(&plain) != ochre::width(&t) {
+            show(&t)
+            return false
+        }
+        var i = 0
+        while i < len(t) {
+            let n = ochre::escape_len(&t, i)
+            if (t[i] == 27) != (n > 0) || i + n > len(t) {
+                show(&t)
+                return false
+            }
+            i += 1
+        }
+    }
+    return true
+}
+
+fn test_arbitrary_bytes_truncate_and_wrap() -> bool {
+    for k in 0..400 {
+        let t = noise((k as i64) * 104729 + 3, 1 + k % 80, true)
+        let limit = k % 13
+        var cut: bytes = seq_new()
+        var wrapped: bytes = seq_new()
+        var o = ochre::wrap_options(2 + k % 11)
+        o.indent = k % 3
+        o.hanging = k % 4
+        let ok = ochre::truncate(&t, limit, &b("…"), &mut cut) && ochre::wrap(&t, o, &mut wrapped)
+        if !ok || ochre::width(&cut) > limit {
+            print(k)
+            show(&t)
+            show(&cut)
+            return false
+        }
+    }
+    return true
+}
+
+fn test_arbitrary_bytes_everything_else() -> bool {
+    // Nothing here may stop the program, whatever the bytes.
+    for k in 0..200 {
+        let t = noise((k as i64) * 15485863 + 5, 1 + k % 50, true)
+        let u = noise((k as i64) * 32452843 + 7, k % 20, true)
+        var out: bytes = seq_new()
+        var tb = ochre::new_table()
+        ochre::add_column(&mut tb, &u, Align::Center)
+        ochre::add_cell(&mut tb, &t)
+        ochre::add_cell(&mut tb, &u)
+        ochre::add_row(&mut tb)
+        ochre::add_cell(&mut tb, &u)
+        ochre::align_numbers(&mut tb)
+        tb.max_columns = k % 30
+        tb.color = k % 2 == 0
+        var ok = ochre::render_table(&tb, &mut out)
+        tb.border = Border::Markdown
+        ok = ok && ochre::render_table(&tb, &mut out)
+        tb.border = Border::Plain
+        ok = ok && ochre::set_limit(&mut tb, 0, 1 + k % 5, Overflow::Truncate) && ochre::render_table(&tb, &mut out)
+        var list: [bytes] = seq_new()
+        push(list, noise((k as i64) + 11, k % 30, true))
+        push(list, noise((k as i64) + 13, k % 40, true))
+        var depths: [i32] = seq_new()
+        push(depths, k % 3)
+        push(depths, k % 5 - 1)
+        ok = ok && ochre::pad(&t, k % 40, Align::Center, &mut out) && ochre::fit(&t, k % 40, Align::Right, &u, &mut out) &&
+            ochre::expand_tabs(&t, k % 9, &mut out) && ochre::boxed(&t, k % 25, k % 2 == 1, &mut out) &&
+            ochre::key_values(&list, &list, &u, k % 25, &mut out) && ochre::tree(&depths, &list, false, &mut out) &&
+            ochre::append_rule(&mut out, k % 50, &t, false)
+        ochre::append_link(&mut out, &t, &u)
+        ochre::append_styled(&mut out, ochre::bold(ochre::style()), &t)
+        if !ok || ochre::is_numeric(&t) && len(t) == 0 || ochre::color_allowed(&t, false) && len(t) == 0 {
+            print(k)
+            return false
+        }
+    }
+    return true
+}

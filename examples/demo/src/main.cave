@@ -1,0 +1,149 @@
+// A tour of Ochre: a titled rule, a table, a wrapped paragraph, a
+// key-value list, a tree and a boxed note.
+//
+//     demo [--color | --no-color] [--width COLUMNS]
+//
+// Without options the width is the terminal's (80 when the output is not a
+// terminal) and colour follows `ochre::detect_color`. Everything is built
+// in one buffer and written once.
+
+use std::append_str
+use ochre::Align
+use ochre::Border
+use ochre::Color
+use ochre::Overflow
+
+fn text(s: &str) -> bytes {
+    return std::bytes_from_str(s)
+}
+
+// One row of the package table. The state is coloured when `color` is set.
+fn add_package(t: &mut ochre::Table, color: bool, name: &str, version: &str, size: &str, state: &str, note: &str) {
+    ochre::add_row(t)
+    ochre::add_cell_str(t, name)
+    ochre::add_cell_str(t, version)
+    ochre::add_cell_str(t, size)
+    var paint = ochre::fg(ochre::style(), Color::Green)
+    if !std::bytes_eq_str(&text(state), "ok") {
+        paint = ochre::bold(ochre::fg(ochre::style(), Color::Yellow))
+    }
+    var cell: bytes = seq_new()
+    ochre::append_styled_if(&mut cell, color, paint, &text(state))
+    ochre::add_cell(t, &cell)
+    ochre::add_cell_str(t, note)
+}
+
+fn main() -> i32 {
+    var color = ochre::detect_color(1)
+    var columns = ochre::terminal_columns(80)
+    var i = 1
+    while i < args::count() {
+        var arg: bytes = seq_new()
+        let got = args::get(i, &mut arg)
+        if std::bytes_eq_str(&arg, "--color") {
+            color = true
+        } else if std::bytes_eq_str(&arg, "--no-color") {
+            color = false
+        } else if std::bytes_eq_str(&arg, "--width") && i + 1 < args::count() {
+            var value: bytes = seq_new()
+            let got_value = args::get(i + 1, &mut value)
+            match std::parse_nonnegative_i64(&value) {
+                Some(n) => {
+                    if n >= 20 && n <= 500 {
+                        columns = n as i32
+                    }
+                }
+                None => { }
+            }
+            i += 1
+        } else {
+            let w = fs::write_str(2, "usage: demo [--color | --no-color] [--width COLUMNS]\n")
+            return 2
+        }
+        i += 1
+    }
+
+    var out: bytes = seq_new()
+
+    // A rule with a title.
+    ochre::append_rule(&mut out, columns, &text("Packages"), false)
+    push(out, '\n')
+
+    // A table: numbers right-aligned, the last column wrapped so that the
+    // whole table fits the width.
+    var t = ochre::new_table()
+    ochre::add_column(&mut t, &text("Name"), Align::Left)
+    ochre::add_column(&mut t, &text("Version"), Align::Left)
+    ochre::add_column(&mut t, &text("Size"), Align::Left)
+    ochre::add_column(&mut t, &text("State"), Align::Center)
+    ochre::add_column(&mut t, &text("Notes"), Align::Left)
+    add_package(&mut t, color, "ochre", "0.1.0", "182", "ok", "Styled text, display width, wrapping, tables and progress lines.")
+    add_package(&mut t, color, "basalt", "0.1.0", "2,849", "ok", "An event loop with timers and channels.")
+    add_package(&mut t, color, "日本語", "0.3.2", "97", "outdated", "Wide characters take two columns: 表の幅は正しい。")
+    ochre::align_numbers(&mut t)
+    t.max_columns = columns
+    t.color = color
+    ochre::render_table(&t, &mut out)
+    push(out, '\n')
+
+    // A paragraph with a hanging indent. The emphasis crosses a line break
+    // and is closed and reopened around it.
+    var para: bytes = seq_new()
+    append_str(&mut para, "Note: ")
+    ochre::append_styled_if(&mut para, color, ochre::underline(ochre::style()), &text("every line of wrapped text is self-contained, so a style that is still active at a line break is switched off there and on again after the indent"))
+    append_str(&mut para, ". Words are never split unless one is wider than the whole line, and widths are counted in terminal columns, not bytes.")
+    var opts = ochre::wrap_options(columns)
+    opts.hanging = 6
+    ochre::wrap(&para, opts, &mut out)
+    append_str(&mut out, "\n\n")
+
+    // An aligned list of keys and values.
+    var keys: [bytes] = seq_new()
+    var values: [bytes] = seq_new()
+    push(keys, text("Downloaded"))
+    var size: bytes = seq_new()
+    ochre::append_size(&mut size, 48318382)
+    push(values, size)
+    push(keys, text("Elapsed"))
+    var took: bytes = seq_new()
+    ochre::append_duration(&mut took, 83500)
+    push(values, took)
+    push(keys, text("Rate"))
+    var rate: bytes = seq_new()
+    ochre::append_rate(&mut rate, 48318382, 83500, true)
+    push(values, rate)
+    ochre::key_values(&keys, &values, &text(" : "), columns, &mut out)
+    push(out, '\n')
+
+    // A tree from a list of depths and labels.
+    var depths: [i32] = seq_new()
+    var labels: [bytes] = seq_new()
+    push(depths, 0)
+    push(labels, text("ochre"))
+    push(depths, 1)
+    push(labels, text("src"))
+    push(depths, 2)
+    push(labels, text("ochre.cave"))
+    push(depths, 1)
+    push(labels, text("examples"))
+    push(depths, 2)
+    push(labels, text("demo"))
+    push(depths, 2)
+    push(labels, text("progress"))
+    push(depths, 1)
+    push(labels, text("README.md"))
+    ochre::tree(&depths, &labels, false, &mut out)
+    push(out, '\n')
+
+    // A boxed note.
+    var box_width = columns
+    if box_width > 44 {
+        box_width = 44
+    }
+    ochre::boxed(&text("Ochre only builds bytes. This program wrote them all with one call."), box_width, false, &mut out)
+
+    if !fs::write_all(1, &out) {
+        return 1
+    }
+    return 0
+}

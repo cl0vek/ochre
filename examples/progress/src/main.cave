@@ -1,0 +1,106 @@
+// An animated status line: a spinner while "connecting", then a progress
+// bar for a pretend download of 48 MiB, about two seconds in all.
+//
+//     progress [--ascii]
+//
+// The library keeps no clock: each frame is drawn from the milliseconds
+// since the start (`net::monotonic_millis`), and the program sleeps between
+// frames (`proc::sleep_ms`). A frame begins with `append_clear_line`, which
+// returns to the start of the line and erases it. The cursor is hidden
+// while the line is animated and shown again before the program ends.
+
+use std::append_str
+use ochre::BarChars
+use ochre::Color
+use ochre::Spinner
+
+fn text(s: &str) -> bytes {
+    return std::bytes_from_str(s)
+}
+
+fn main() -> i32 {
+    var ascii = false
+    if args::count() > 1 {
+        var arg: bytes = seq_new()
+        let got = args::get(1, &mut arg)
+        if !std::bytes_eq_str(&arg, "--ascii") || args::count() > 2 {
+            let w = fs::write_str(2, "usage: progress [--ascii]\n")
+            return 2
+        }
+        ascii = true
+    }
+    let color = ochre::detect_color(1)
+    let total: i64 = 50331648
+    let connect_millis: i64 = 600
+    let download_millis: i64 = 1400
+
+    var opts = ochre::progress_options()
+    opts.bar_columns = 26
+    opts.as_bytes = true
+    opts.rate = true
+    var spinner = Spinner::Dots
+    if ascii {
+        spinner = Spinner::Line
+    } else {
+        opts.chars = BarChars::Smooth
+    }
+    let accent = ochre::fg(ochre::style(), Color::Cyan)
+
+    var frame: bytes = seq_new()
+    ochre::append_hide_cursor(&mut frame)
+    let hidden = fs::write_all(1, &frame)
+
+    let start = net::monotonic_millis()
+    var elapsed: i64 = 0
+
+    // Phase 1: nothing to count yet, so a spinner and a moving bar.
+    while elapsed < connect_millis {
+        frame = seq_new()
+        ochre::append_clear_line(&mut frame)
+        var mark: bytes = seq_new()
+        ochre::append_spinner(&mut mark, spinner, elapsed / 80)
+        ochre::append_styled_if(&mut frame, color, accent, &mark)
+        append_str(&mut frame, " connecting ")
+        ochre::append_bar_unknown(&mut frame, elapsed / 60, opts.bar_columns, opts.chars)
+        let wrote = fs::write_all(1, &frame)
+        proc::sleep_ms(40)
+        elapsed = net::monotonic_millis() - start
+    }
+
+    // Phase 2: a known total.
+    var done: i64 = 0
+    while done < total {
+        elapsed = net::monotonic_millis() - start
+        let spent = elapsed - connect_millis
+        done = total / download_millis * spent
+        if done > total {
+            done = total
+        }
+        frame = seq_new()
+        ochre::append_clear_line(&mut frame)
+        var mark: bytes = seq_new()
+        ochre::append_spinner(&mut mark, spinner, elapsed / 80)
+        ochre::append_styled_if(&mut frame, color, accent, &mark)
+        append_str(&mut frame, " ochre.tar ")
+        ochre::append_progress(&mut frame, done, total, spent, opts)
+        let wrote = fs::write_all(1, &frame)
+        if done < total {
+            proc::sleep_ms(40)
+        }
+    }
+
+    // The summary replaces the status line.
+    frame = seq_new()
+    ochre::append_clear_line(&mut frame)
+    ochre::append_styled_if(&mut frame, color, ochre::bold(ochre::fg(ochre::style(), Color::Green)), &text("done"))
+    append_str(&mut frame, " ochre.tar ")
+    ochre::append_size(&mut frame, total)
+    append_str(&mut frame, " in ")
+    ochre::append_duration(&mut frame, elapsed)
+    push(frame, '\n')
+    ochre::append_show_cursor(&mut frame)
+    if !fs::write_all(1, &frame) {
+        return 1
+    }
+    return 0
+}

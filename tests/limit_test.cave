@@ -1,0 +1,106 @@
+// The output limit of Ochre. Run from the package directory:
+//
+//     cave test tests/limit_test.cave --dep ochre=src --release
+//
+// These tests are kept apart from `ochre_test.cave` because each one fills
+// a buffer to just under 2^31 bytes: they need a little over 2 GB of free
+// memory and, built with `--release`, take a few seconds each (without it, close
+// to half a minute). They check that a function which would take `out`
+// past `max_output()` returns `false` and leaves `out` as it was.
+
+use ochre::Align
+use ochre::BarChars
+
+// A buffer of `2147483647 - room` bytes: 'x' everywhere, `tail` at the end.
+fn nearly_full(room: i32, tail: u8) -> bytes {
+    var out: bytes = seq_new()
+    var block: bytes = seq_new()
+    for i in 0..1048576 {
+        push(block, 'x')
+    }
+    let target = 2147483647 - room
+    while len(out) <= target - 1048576 {
+        std::append_bytes(&mut out, &block)
+    }
+    while len(out) < target - 1 {
+        push(out, 'x')
+    }
+    push(out, tail)
+    return out
+}
+
+fn untouched(out: &bytes, room: i32, tail: u8) -> bool {
+    let n = len(out)
+    return n == 2147483647 - room && out[n - 1] == tail && out[n - 2] == 'x' && out[0] == 'x'
+}
+
+fn text(s: &str) -> bytes {
+    return std::bytes_from_str(s)
+}
+
+fn test_limit_pad_and_fit() -> bool {
+    var out = nearly_full(100, '!')
+    let a = ochre::pad(&text("abc"), 200, Align::Left, &mut out)
+    let c = ochre::fit(&text("abc"), 200, Align::Right, &text("."), &mut out)
+    // Three lines of 40 fit one at a time but not together: the first two are taken back.
+    let d = ochre::pad(&text("a\nb\nc"), 40, Align::Left, &mut out)
+    let same = untouched(&out, 100, '!')
+    let e = ochre::pad(&text("abc"), 50, Align::Left, &mut out)
+    return !a && !c && !d && same && e && len(out) == 2147483647 - 50
+}
+
+fn test_limit_wrap_and_truncate() -> bool {
+    var out = nearly_full(400, '!')
+    var words: bytes = seq_new()
+    var long_line: bytes = seq_new()
+    var tabs: bytes = seq_new()
+    for i in 0..100 {
+        std::append_str(&mut words, "alpha beta ")
+        std::append_str(&mut long_line, "0123456789")
+        push(tabs, '\t')
+    }
+    var o = ochre::wrap_options(40)
+    o.indent = 30
+    let a = ochre::wrap(&words, o, &mut out)
+    let c = ochre::truncate(&long_line, 600, &text("..."), &mut out)
+    let d = ochre::expand_tabs(&tabs, 8, &mut out)
+    let same = untouched(&out, 400, '!')
+    let e = ochre::wrap(&text("alpha beta"), ochre::wrap_options(5), &mut out)
+    return !a && !c && !d && same && e && len(out) == 2147483647 - 400 + 10
+}
+
+fn test_limit_table_and_lists() -> bool {
+    var out = nearly_full(120, '!')
+    var t = ochre::new_table()
+    ochre::add_column(&mut t, &text("Name"), Align::Left)
+    ochre::add_column(&mut t, &text("Value"), Align::Left)
+    for i in 0..4 {
+        ochre::add_row(&mut t)
+        ochre::add_cell_str(&mut t, "key")
+        ochre::add_cell_str(&mut t, "some value")
+    }
+    let a = ochre::render_table(&t, &mut out)
+    var keys: [bytes] = seq_new()
+    var values: [bytes] = seq_new()
+    var depths: [i32] = seq_new()
+    for i in 0..12 {
+        push(keys, text("key"))
+        push(values, text("a value"))
+        push(depths, i)
+    }
+    let c = ochre::key_values(&keys, &values, &text(": "), 0, &mut out)
+    let d = ochre::tree(&depths, &values, false, &mut out)
+    let e = ochre::boxed(&text("one\ntwo\nthree\nfour\nfive\nsix"), 0, false, &mut out)
+    return !a && !c && !d && !e && untouched(&out, 120, '!')
+}
+
+fn test_limit_bars_and_rules() -> bool {
+    var out = nearly_full(30, '!')
+    let a = ochre::append_bar(&mut out, 1, 2, 40, BarChars::Ascii)
+    let c = ochre::append_bar_unknown(&mut out, 3, 40, BarChars::Blocks)
+    let d = ochre::append_progress(&mut out, 1, 2, 1000, ochre::progress_options())
+    let e = ochre::append_rule(&mut out, 40, &text("title"), false)
+    let same = untouched(&out, 30, '!')
+    let f = ochre::append_bar(&mut out, 1, 2, 8, BarChars::Ascii)
+    return !a && !c && !d && !e && same && f && len(out) == 2147483647 - 22
+}

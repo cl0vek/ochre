@@ -1,0 +1,13 @@
+name:ochre
+version:0.1.0
+description:Terminal output for command-line programs: styled text, display width, wrapping, tables, progress bars, trees and boxes, all generated as bytes.
+license:MIT OR Apache-2.0
+category:cli-tools
+keyword:terminal
+keyword:ansi
+keyword:color
+keyword:table
+keyword:progress
+keyword:unicode-width
+keyword:wrap
+keyword:cli

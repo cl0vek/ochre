@@ -1,0 +1,3754 @@
+// Ochre — terminal output for command-line programs.
+//
+// Styled text, display width, wrapping, tables, progress lines and a few
+// small layout helpers. Everything here generates text: a function appends
+// bytes to a caller-owned `out: &mut bytes` and the program decides where to
+// write them. Nothing is printed, no clock is read and no state is kept, so
+// every function gives the same bytes for the same arguments.
+//
+// Conventions
+//   - Text comes in as `&[u8]`. It is read as UTF-8; a byte that is not part
+//     of a valid UTF-8 sequence is kept as it is and counted as one column.
+//   - `append_NAME(out, ...)` builds something from its arguments.
+//     `NAME(text, ..., out)` transforms `text`.
+//   - A function that can make its output much larger than its input (it
+//     pads, repeats, indents or re-applies styles) returns `bool`: `true`
+//     when it appended its result, `false` when the result would take `out`
+//     past `max_output()` bytes, in which case `out` is left as it was.
+//     The check is conservative (it allows three bytes for every column
+//     of a line it draws, plus a little), so a call can also be refused
+//     when its result would end just short of the limit. Functions that
+//     only copy their input, or append a short fixed text, return nothing
+//     and do not check.
+//   - Column counts and repeat counts are clamped to `0..max_columns()`.
+//     No function traps on any argument.
+//   - ANSI escape sequences in text are understood: they take no columns,
+//     are never split, and the colours, attributes and hyperlink they leave
+//     active are closed at the end of every output line and opened again on
+//     the next one by `wrap`, `truncate` and everything built on them.
+//
+// Colour is always the caller's decision: the styled appenders have an `_if`
+// form that takes `enabled: bool`. `detect_color` (before the width tables)
+// applies the usual conventions for a program that has no better rule.
+
+use std::append_str
+use std::append_bytes
+use std::append_byte_slice
+use std::append_i64_decimal
+
+// ---------------------------------------------------------------------------
+// Limits and small helpers
+// ---------------------------------------------------------------------------
+
+/// The largest column count or repeat count any function uses: 65535. Larger
+/// arguments are clamped to it, negative ones to 0.
+pub fn max_columns() -> i32 {
+    return 65535
+}
+
+/// The largest length, in bytes, a checked function lets `out` reach:
+/// 2147483647, the longest buffer `len` can report. A function that returns
+/// `bool` returns `false` and leaves `out` unchanged rather than pass it; the
+/// check allows three bytes for every column of a line being drawn, plus a
+/// little, so it may also do so when the result would end just short of the
+/// limit.
+pub fn max_output() -> i32 {
+    return 2147483647
+}
+
+fn clamp_i32(n: i32, lo: i32, hi: i32) -> i32 {
+    if n < lo {
+        return lo
+    }
+    if n > hi {
+        return hi
+    }
+    return n
+}
+
+// Whether `extra` more bytes still fit in `out`.
+fn fits(out: &bytes, extra: i64) -> bool {
+    return (len(out) as i64) + extra <= 2147483647
+}
+
+// Shorten `out` to `to` bytes.
+fn rollback(out: &mut bytes, to: i32) {
+    while len(out) > to {
+        pop(out)
+    }
+}
+
+fn spaces(out: &mut bytes, count: i64) {
+    var k: i64 = 0
+    while k < count {
+        push(out, ' ')
+        k += 1
+    }
+}
+
+fn repeat_str(out: &mut bytes, piece: &str, count: i64) {
+    var k: i64 = 0
+    while k < count {
+        append_str(out, piece)
+        k += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Styles (ANSI SGR)
+// ---------------------------------------------------------------------------
+
+/// A colour for text or its background.
+///   - `Default`: the terminal's own colour (nothing is emitted);
+///   - `Black` to `White`: the 8 basic colours (SGR 30-37, background 40-47);
+///   - `BrightBlack` to `BrightWhite`: the 8 bright colours (90-97, 100-107);
+///   - `Indexed(n)`: the 256-colour palette (`38;5;n`), `n` clamped to 0-255;
+///   - `Rgb(r, g, b)`: 24-bit colour (`38;2;r;g;b`), each part clamped to
+///     0-255.
+pub enum Color {
+    Default,
+    Black,
+    Red,
+    Green,
+    Yellow,
+    Blue,
+    Magenta,
+    Cyan,
+    White,
+    BrightBlack,
+    BrightRed,
+    BrightGreen,
+    BrightYellow,
+    BrightBlue,
+    BrightMagenta,
+    BrightCyan,
+    BrightWhite,
+    Indexed(i32),
+    Rgb(i32, i32, i32),
+}
+
+/// A text style: a foreground colour, a background colour and a set of
+/// attributes. It is a small copyable value. Start from `style()` and add to
+/// it with `fg`, `bg`, `bold`, `dim`, `italic`, `underline`, `inverse` and
+/// `strike`; `attrs` is a bit set those functions maintain (bold 1, dim 2,
+/// italic 4, underline 8, inverse 16, strike 32).
+pub struct Style {
+    fg: Color,
+    bg: Color,
+    attrs: i32,
+}
+
+/// The plain style: default colours and no attributes. Appending it emits
+/// nothing.
+pub fn style() -> Style {
+    return Style { fg: Color::Default, bg: Color::Default, attrs: 0 }
+}
+
+/// `s` with the foreground colour `c`.
+pub fn fg(s: Style, c: Color) -> Style {
+    return Style { fg: c, bg: s.bg, attrs: s.attrs }
+}
+
+/// `s` with the background colour `c`.
+pub fn bg(s: Style, c: Color) -> Style {
+    return Style { fg: s.fg, bg: c, attrs: s.attrs }
+}
+
+/// `s` with bold (SGR 1).
+pub fn bold(s: Style) -> Style {
+    return Style { fg: s.fg, bg: s.bg, attrs: s.attrs | 1 }
+}
+
+/// `s` with dim, also called faint (SGR 2).
+pub fn dim(s: Style) -> Style {
+    return Style { fg: s.fg, bg: s.bg, attrs: s.attrs | 2 }
+}
+
+/// `s` with italic (SGR 3).
+pub fn italic(s: Style) -> Style {
+    return Style { fg: s.fg, bg: s.bg, attrs: s.attrs | 4 }
+}
+
+/// `s` with underline (SGR 4).
+pub fn underline(s: Style) -> Style {
+    return Style { fg: s.fg, bg: s.bg, attrs: s.attrs | 8 }
+}
+
+/// `s` with inverse video: foreground and background swapped (SGR 7).
+pub fn inverse(s: Style) -> Style {
+    return Style { fg: s.fg, bg: s.bg, attrs: s.attrs | 16 }
+}
+
+/// `s` with strikethrough (SGR 9).
+pub fn strike(s: Style) -> Style {
+    return Style { fg: s.fg, bg: s.bg, attrs: s.attrs | 32 }
+}
+
+/// Whether `s` is the plain style: both colours `Default` and no attribute
+/// this module knows.
+pub fn is_plain(s: Style) -> bool {
+    return (s.attrs & 63) == 0 && color_slot(s.fg) < 0 && color_slot(s.bg) < 0
+}
+
+// -1 for Default, 0-15 for the named colours, 16 for Indexed, 17 for Rgb.
+fn color_slot(c: Color) -> i32 {
+    match c {
+        Default => { return -1 }
+        Black => { return 0 }
+        Red => { return 1 }
+        Green => { return 2 }
+        Yellow => { return 3 }
+        Blue => { return 4 }
+        Magenta => { return 5 }
+        Cyan => { return 6 }
+        White => { return 7 }
+        BrightBlack => { return 8 }
+        BrightRed => { return 9 }
+        BrightGreen => { return 10 }
+        BrightYellow => { return 11 }
+        BrightBlue => { return 12 }
+        BrightMagenta => { return 13 }
+        BrightCyan => { return 14 }
+        BrightWhite => { return 15 }
+        Indexed(n) => { return 16 }
+        Rgb(r, g, b) => { return 17 }
+    }
+}
+
+fn color_from_slot(slot: i32) -> Color {
+    if slot == 0 { return Color::Black }
+    if slot == 1 { return Color::Red }
+    if slot == 2 { return Color::Green }
+    if slot == 3 { return Color::Yellow }
+    if slot == 4 { return Color::Blue }
+    if slot == 5 { return Color::Magenta }
+    if slot == 6 { return Color::Cyan }
+    if slot == 7 { return Color::White }
+    if slot == 8 { return Color::BrightBlack }
+    if slot == 9 { return Color::BrightRed }
+    if slot == 10 { return Color::BrightGreen }
+    if slot == 11 { return Color::BrightYellow }
+    if slot == 12 { return Color::BrightBlue }
+    if slot == 13 { return Color::BrightMagenta }
+    if slot == 14 { return Color::BrightCyan }
+    if slot == 15 { return Color::BrightWhite }
+    return Color::Default
+}
+
+// Append one SGR parameter, preceded by the introducer or a separator.
+// `count` is the number of parameters written so far; the new count is
+// returned.
+fn sgr_param(out: &mut bytes, count: i32, code: i32) -> i32 {
+    if count == 0 {
+        append_str(out, "\x1b[")
+    } else {
+        push(out, ';')
+    }
+    append_i64_decimal(out, code as i64)
+    return count + 1
+}
+
+// Append the parameters of colour `c`; `base` is 30 for text, 40 for the
+// background.
+fn sgr_color(out: &mut bytes, count: i32, c: Color, base: i32) -> i32 {
+    let slot = color_slot(c)
+    if slot < 0 {
+        return count
+    }
+    if slot < 8 {
+        return sgr_param(out, count, base + slot)
+    }
+    if slot < 16 {
+        return sgr_param(out, count, base + 52 + slot)
+    }
+    var n = sgr_param(out, count, base + 8)
+    match c {
+        Indexed(i) => {
+            n = sgr_param(out, n, 5)
+            n = sgr_param(out, n, clamp_i32(i, 0, 255))
+        }
+        Rgb(r, g, b) => {
+            n = sgr_param(out, n, 2)
+            n = sgr_param(out, n, clamp_i32(r, 0, 255))
+            n = sgr_param(out, n, clamp_i32(g, 0, 255))
+            n = sgr_param(out, n, clamp_i32(b, 0, 255))
+        }
+        _ => { }
+    }
+    return n
+}
+
+/// Append the one SGR sequence that turns `s` on: `ESC [ codes m`, with the
+/// codes in the fixed order bold, dim, italic, underline, inverse, strike,
+/// foreground, background (for example `ESC[1;31m`). Appends nothing for the
+/// plain style. At most 50 bytes.
+pub fn append_sgr(out: &mut bytes, s: Style) {
+    var n = 0
+    if (s.attrs & 1) != 0 { n = sgr_param(out, n, 1) }
+    if (s.attrs & 2) != 0 { n = sgr_param(out, n, 2) }
+    if (s.attrs & 4) != 0 { n = sgr_param(out, n, 3) }
+    if (s.attrs & 8) != 0 { n = sgr_param(out, n, 4) }
+    if (s.attrs & 16) != 0 { n = sgr_param(out, n, 7) }
+    if (s.attrs & 32) != 0 { n = sgr_param(out, n, 9) }
+    n = sgr_color(out, n, s.fg, 30)
+    n = sgr_color(out, n, s.bg, 40)
+    if n > 0 {
+        push(out, 'm')
+    }
+}
+
+/// Append `ESC[0m`, which turns every colour and attribute off.
+pub fn append_reset(out: &mut bytes) {
+    append_str(out, "\x1b[0m")
+}
+
+/// Append `text` in style `s`: the SGR sequence, the text, and a reset. For
+/// the plain style the text alone is appended. `text` is copied as it is; a
+/// style it sets itself ends at the reset, and line feeds in it are not
+/// treated specially (use `wrap` to carry a style across lines).
+pub fn append_styled(out: &mut bytes, s: Style, text: &[u8]) {
+    if is_plain(s) {
+        append_bytes(out, text)
+        return
+    }
+    append_sgr(out, s)
+    append_bytes(out, text)
+    append_reset(out)
+}
+
+/// `append_styled` when `enabled`, otherwise `text` alone. This is the colour
+/// switch: compute `enabled` once (see `detect_color`) and pass it everywhere.
+pub fn append_styled_if(out: &mut bytes, enabled: bool, s: Style, text: &[u8]) {
+    if enabled {
+        append_styled(out, s, text)
+    } else {
+        append_bytes(out, text)
+    }
+}
+
+/// Append `text` as a terminal hyperlink to `url` (OSC 8): `ESC ] 8 ; ; url
+/// ESC \`, the text, then `ESC ] 8 ; ; ESC \`. Control bytes (below 0x20, and
+/// 0x7F) are left out of the URL so it cannot end the sequence early. With an
+/// empty URL the text alone is appended.
+pub fn append_link(out: &mut bytes, url: &[u8], text: &[u8]) {
+    var any = false
+    for b in url {
+        if b >= 32 && b != 127 {
+            any = true
+        }
+    }
+    if !any {
+        append_bytes(out, text)
+        return
+    }
+    append_str(out, "\x1b]8;;")
+    for b in url {
+        if b >= 32 && b != 127 {
+            push(out, b)
+        }
+    }
+    append_str(out, "\x1b\\")
+    append_bytes(out, text)
+    append_str(out, "\x1b]8;;\x1b\\")
+}
+
+/// `append_link` when `enabled`, otherwise `text` alone.
+pub fn append_link_if(out: &mut bytes, enabled: bool, url: &[u8], text: &[u8]) {
+    if enabled {
+        append_link(out, url, text)
+    } else {
+        append_bytes(out, text)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Escape sequences
+// ---------------------------------------------------------------------------
+
+/// The length in bytes of the escape sequence starting at `text[at]`, or 0
+/// when `at` is out of range or `text[at]` is not ESC (0x1B). Recognised: CSI
+/// (`ESC [`, parameter bytes, intermediate bytes, one final byte), the string
+/// sequences OSC, DCS, SOS, PM and APC (`ESC ]`, `P`, `X`, `^`, `_`, up to BEL
+/// or `ESC \`), and other escapes (`ESC`, intermediate bytes, one final byte).
+/// A malformed sequence ends before the first byte that cannot belong to it; a
+/// truncated one ends at the end of the text; a string sequence also ends
+/// before an ESC that does not begin `ESC \`. An ESC followed by nothing
+/// usable is a sequence of length 1. The 8-bit C1 forms (0x9B and so on) are
+/// not recognised: in UTF-8 those bytes are parts of characters.
+pub fn escape_len(text: &[u8], at: i32) -> i32 {
+    let n = len(text)
+    if at < 0 || at >= n {
+        return 0
+    }
+    if text[at] != 27 {
+        return 0
+    }
+    if at + 1 >= n {
+        return 1
+    }
+    let kind = text[at + 1]
+    var j = at + 2
+    if kind == '[' {
+        while j < n && text[j] >= 48 && text[j] <= 63 {
+            j += 1
+        }
+        while j < n && text[j] >= 32 && text[j] <= 47 {
+            j += 1
+        }
+        if j < n && text[j] >= 64 && text[j] <= 126 {
+            j += 1
+        }
+        return j - at
+    }
+    if kind == ']' || kind == 'P' || kind == 'X' || kind == '^' || kind == '_' {
+        while j < n {
+            let b = text[j]
+            if b == 7 {
+                return j + 1 - at
+            }
+            if b == 27 {
+                if j + 1 < n && text[j + 1] == '\\' {
+                    return j + 2 - at
+                }
+                return j - at
+            }
+            j += 1
+        }
+        return n - at
+    }
+    j = at + 1
+    while j < n && text[j] >= 32 && text[j] <= 47 {
+        j += 1
+    }
+    if j < n && text[j] >= 48 && text[j] <= 126 {
+        return j + 1 - at
+    }
+    return j - at
+}
+
+/// Append `text` without its escape sequences (as `escape_len` delimits them),
+/// so what is left is what a terminal would show as characters. Other control
+/// characters are kept. The bytes are not otherwise looked at: where an escape
+/// sequence stood between the bytes of a broken UTF-8 character, removing it
+/// leaves those bytes side by side. Never fails; linear time.
+pub fn strip_ansi(text: &[u8], out: &mut bytes) {
+    let n = len(text)
+    var i = 0
+    while i < n {
+        if text[i] == 27 {
+            i += escape_len(text, i)
+        } else {
+            var j = i + 1
+            while j < n && text[j] != 27 {
+                j += 1
+            }
+            append_byte_slice(out, text[i:j])
+            i = j
+        }
+    }
+}
+
+// The colours, attributes and hyperlink a run of text has left active.
+// `link` is the body of the OSC 8 that opened the link, after `8;`
+// (`params;uri`); empty when no link is open.
+struct Pen {
+    style: Style,
+    link: bytes,
+}
+
+fn pen_new() -> Pen {
+    return Pen { style: style(), link: seq_new() }
+}
+
+fn pen_active(pen: &Pen) -> bool {
+    return len(pen.link) > 0 || !is_plain(pen.style)
+}
+
+// Turn the pen on: at most `pen_cost` bytes together with `pen_close`.
+fn pen_open(out: &mut bytes, pen: &Pen) {
+    append_sgr(out, pen.style)
+    if len(pen.link) > 0 {
+        append_str(out, "\x1b]8;")
+        append_bytes(out, &pen.link)
+        append_str(out, "\x1b\\")
+    }
+}
+
+fn pen_close(out: &mut bytes, pen: &Pen) {
+    if len(pen.link) > 0 {
+        append_str(out, "\x1b]8;;\x1b\\")
+    }
+    if !is_plain(pen.style) {
+        append_reset(out)
+    }
+}
+
+// An upper bound on the bytes `pen_open` and `pen_close` append together.
+fn pen_cost(pen: &Pen) -> i64 {
+    return (len(pen.link) as i64) + 96
+}
+
+struct Number {
+    value: i32,
+    next: i32,
+}
+
+// Read one `;`-separated decimal parameter starting at `at`. An empty
+// parameter is 0; large values stop growing at 65535. `next` is the index
+// after the separator, or `len(params) + 1` after the last parameter.
+fn sgr_number(params: &[u8], at: i32) -> Number {
+    let n = len(params)
+    var v = 0
+    var i = at
+    while i < n && params[i] != ';' {
+        if v < 65535 {
+            v = v * 10 + ((params[i] - '0') as i32)
+        }
+        i += 1
+    }
+    return Number { value: v, next: i + 1 }
+}
+
+// The style after an SGR sequence with the parameters `params` (digits and
+// `;` only) is applied to `s`. Codes this module has no attribute for are
+// ignored.
+fn sgr_apply(s: Style, params: &[u8]) -> Style {
+    let n = len(params)
+    var st = s
+    var i = 0
+    while i <= n {
+        let p = sgr_number(params, i)
+        i = p.next
+        let code = p.value
+        if code == 0 {
+            st = style()
+        } else if code == 1 {
+            st.attrs = st.attrs | 1
+        } else if code == 2 {
+            st.attrs = st.attrs | 2
+        } else if code == 3 {
+            st.attrs = st.attrs | 4
+        } else if code == 4 {
+            st.attrs = st.attrs | 8
+        } else if code == 7 {
+            st.attrs = st.attrs | 16
+        } else if code == 9 {
+            st.attrs = st.attrs | 32
+        } else if code == 22 {
+            st.attrs = st.attrs & ~3
+        } else if code == 23 {
+            st.attrs = st.attrs & ~4
+        } else if code == 24 {
+            st.attrs = st.attrs & ~8
+        } else if code == 27 {
+            st.attrs = st.attrs & ~16
+        } else if code == 29 {
+            st.attrs = st.attrs & ~32
+        } else if code >= 30 && code <= 37 {
+            st.fg = color_from_slot(code - 30)
+        } else if code == 39 {
+            st.fg = Color::Default
+        } else if code >= 40 && code <= 47 {
+            st.bg = color_from_slot(code - 40)
+        } else if code == 49 {
+            st.bg = Color::Default
+        } else if code >= 90 && code <= 97 {
+            st.fg = color_from_slot(code - 82)
+        } else if code >= 100 && code <= 107 {
+            st.bg = color_from_slot(code - 92)
+        } else if code == 38 || code == 48 {
+            var c = Color::Default
+            var known = false
+            if i <= n {
+                let mode = sgr_number(params, i)
+                i = mode.next
+                if mode.value == 5 {
+                    var index = 0
+                    if i <= n {
+                        let q = sgr_number(params, i)
+                        i = q.next
+                        index = q.value
+                    }
+                    c = Color::Indexed(clamp_i32(index, 0, 255))
+                    known = true
+                } else if mode.value == 2 {
+                    var r = 0
+                    var g = 0
+                    var b = 0
+                    if i <= n {
+                        let q = sgr_number(params, i)
+                        i = q.next
+                        r = q.value
+                    }
+                    if i <= n {
+                        let q = sgr_number(params, i)
+                        i = q.next
+                        g = q.value
+                    }
+                    if i <= n {
+                        let q = sgr_number(params, i)
+                        i = q.next
+                        b = q.value
+                    }
+                    c = Color::Rgb(clamp_i32(r, 0, 255), clamp_i32(g, 0, 255), clamp_i32(b, 0, 255))
+                    known = true
+                }
+            }
+            if known {
+                if code == 38 {
+                    st.fg = c
+                } else {
+                    st.bg = c
+                }
+            }
+        }
+    }
+    return st
+}
+
+// Update the pen for one escape sequence. Only SGR sequences made of
+// digits and `;`, and OSC 8 hyperlinks, change it.
+fn pen_track(pen: &mut Pen, seq: &[u8]) {
+    let n = len(seq)
+    if n < 3 {
+        return
+    }
+    if seq[1] == '[' {
+        if seq[n - 1] != 'm' {
+            return
+        }
+        for k in 2..n - 1 {
+            let b = seq[k]
+            if (b < '0' || b > '9') && b != ';' {
+                return
+            }
+        }
+        pen.style = sgr_apply(pen.style, seq[2:n - 1])
+        return
+    }
+    if seq[1] != ']' {
+        return
+    }
+    var e = n
+    if seq[n - 1] == 7 {
+        e = n - 1
+    } else if n >= 4 && seq[n - 1] == '\\' && seq[n - 2] == 27 {
+        e = n - 2
+    }
+    if e < 4 {
+        return
+    }
+    if seq[2] != '8' || seq[3] != ';' {
+        return
+    }
+    var semi = -1
+    for k in 4..e {
+        if seq[k] == ';' {
+            semi = k
+            break
+        }
+    }
+    if semi < 0 {
+        return
+    }
+    var link: bytes = seq_new()
+    if semi + 1 < e {
+        append_byte_slice(&mut link, seq[4:e])
+    }
+    pen.link = link
+}
+
+// Update the pen for every escape sequence in `text`.
+fn track_escapes(pen: &mut Pen, text: &[u8]) {
+    let n = len(text)
+    var i = 0
+    while i < n {
+        if text[i] == 27 {
+            let k = escape_len(text, i)
+            pen_track(pen, text[i:i + k])
+            i += k
+        } else {
+            i += 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Display width
+// ---------------------------------------------------------------------------
+
+struct Glyph {
+    cp: i32,
+    size: i32,
+}
+
+// Decode the UTF-8 sequence at `text[at]` (`at` in range). An invalid or
+// truncated sequence, an overlong form, a surrogate or a value above
+// U+10FFFF gives `cp` -1 and `size` 1: the one byte is taken alone.
+fn decode(text: &[u8], at: i32) -> Glyph {
+    let n = len(text)
+    let b0 = text[at] as i32
+    if b0 < 128 {
+        return Glyph { cp: b0, size: 1 }
+    }
+    if b0 >= 194 && b0 <= 223 {
+        if at + 1 < n {
+            let b1 = text[at + 1] as i32
+            if b1 >= 128 && b1 <= 191 {
+                return Glyph { cp: (b0 & 31) * 64 + (b1 & 63), size: 2 }
+            }
+        }
+        return Glyph { cp: -1, size: 1 }
+    }
+    if b0 >= 224 && b0 <= 239 {
+        if at + 2 < n {
+            let b1 = text[at + 1] as i32
+            let b2 = text[at + 2] as i32
+            var lo = 128
+            var hi = 191
+            if b0 == 224 {
+                lo = 160
+            }
+            if b0 == 237 {
+                hi = 159
+            }
+            if b1 >= lo && b1 <= hi && b2 >= 128 && b2 <= 191 {
+                return Glyph { cp: (b0 & 15) * 4096 + (b1 & 63) * 64 + (b2 & 63), size: 3 }
+            }
+        }
+        return Glyph { cp: -1, size: 1 }
+    }
+    if b0 >= 240 && b0 <= 244 {
+        if at + 3 < n {
+            let b1 = text[at + 1] as i32
+            let b2 = text[at + 2] as i32
+            let b3 = text[at + 3] as i32
+            var lo = 128
+            var hi = 191
+            if b0 == 240 {
+                lo = 144
+            }
+            if b0 == 244 {
+                hi = 143
+            }
+            if b1 >= lo && b1 <= hi && b2 >= 128 && b2 <= 191 && b3 >= 128 && b3 <= 191 {
+                return Glyph { cp: (b0 & 7) * 262144 + (b1 & 63) * 4096 + (b2 & 63) * 64 + (b3 & 63), size: 4 }
+            }
+        }
+        return Glyph { cp: -1, size: 1 }
+    }
+    return Glyph { cp: -1, size: 1 }
+}
+
+/// The number of terminal columns the code point `cp` takes: 0, 1 or 2.
+///   - 0 for control characters (U+0000-001F, U+007F-009F), for combining
+///     marks and other zero-width code points (general categories Mn, Me and
+///     Cf, including the zero-width joiner and the variation selectors, but
+///     not the soft hyphen U+00AD or the visible Arabic and Syriac prefix
+///     marks), for the line and paragraph separators, and for the Hangul
+///     medial and final jamo (U+1160-11FF, U+D7B0-D7FB);
+///   - 2 for East Asian Wide and Fullwidth code points (CJK, Hangul syllables,
+///     kana, fullwidth forms, and the emoji that are wide by default);
+///   - 1 for everything else, including East Asian Ambiguous code points,
+///     unassigned ones and values outside U+0000-10FFFF.
+/// The tables follow Unicode 16.0 and are an approximation of what a terminal
+/// does: a terminal may use other tables, may draw an emoji sequence joined by
+/// U+200D as one glyph, and may widen a character followed by U+FE0F. Each of
+/// those is counted here code point by code point.
+pub fn codepoint_width(cp: i32) -> i32 {
+    if cp < 32 {
+        if cp < 0 {
+            return 1
+        }
+        return 0
+    }
+    if cp < 127 {
+        return 1
+    }
+    if cp < 160 {
+        return 0
+    }
+    if cp < 768 {
+        return 1
+    }
+    if zero_table(cp) {
+        return 0
+    }
+    if cp < 4352 {
+        return 1
+    }
+    if wide_table(cp) {
+        return 2
+    }
+    return 1
+}
+
+// One step through text. `kind` is 0 for a character (or one invalid
+// byte), 1 for an escape sequence, 2 for a line feed, 3 for a space and 4
+// for a tab. `size` is its length in bytes and `cols` its width, except
+// that a tab's width depends on the column and is left 0 here.
+struct Unit {
+    kind: i32,
+    size: i32,
+    cols: i32,
+}
+
+fn unit_at(text: &[u8], at: i32) -> Unit {
+    let b = text[at]
+    if b > 32 && b < 127 {
+        return Unit { kind: 0, size: 1, cols: 1 }
+    }
+    if b == ' ' {
+        return Unit { kind: 3, size: 1, cols: 1 }
+    }
+    if b == '\n' {
+        return Unit { kind: 2, size: 1, cols: 0 }
+    }
+    if b == '\t' {
+        return Unit { kind: 4, size: 1, cols: 0 }
+    }
+    if b == 27 {
+        return Unit { kind: 1, size: escape_len(text, at), cols: 0 }
+    }
+    if b < 128 {
+        return Unit { kind: 0, size: 1, cols: 0 }
+    }
+    let g = decode(text, at)
+    return Unit { kind: 0, size: g.size, cols: codepoint_width(g.cp) }
+}
+
+// The columns a tab takes at column `col`: up to the next multiple of 8.
+fn tab_advance(col: i64) -> i64 {
+    return 8 - (col % 8)
+}
+
+struct Extent {
+    end: i32,
+    cols: i64,
+}
+
+// The line starting at `from`: `end` is the index of its line feed (or
+// `len(text)`), `cols` its display width.
+fn line_extent(text: &[u8], from: i32) -> Extent {
+    let n = len(text)
+    var i = from
+    var col: i64 = 0
+    while i < n {
+        let u = unit_at(text, i)
+        if u.kind == 2 {
+            break
+        }
+        if u.kind == 4 {
+            col += tab_advance(col)
+        } else {
+            col += u.cols as i64
+        }
+        i += u.size
+    }
+    return Extent { end: i, cols: col }
+}
+
+/// The display width of `text` in terminal columns: the width of its widest
+/// line.
+///   - Each code point counts as `codepoint_width` says; a byte that is not
+///     valid UTF-8 counts 1.
+///   - Escape sequences (see `escape_len`) count 0.
+///   - A tab advances to the next multiple of 8 columns, counted from the
+///     start of its line, as a terminal with default tab stops does for text
+///     that starts at the left margin.
+///   - A line feed starts a new line at column 0; other control characters
+///     count 0.
+/// Empty text is 0. A result above 2147483647 is returned as 2147483647.
+/// Linear time, no allocation.
+pub fn width(text: &[u8]) -> i32 {
+    let n = len(text)
+    var best: i64 = 0
+    var i = 0
+    while true {
+        let ext = line_extent(text, i)
+        if ext.cols > best {
+            best = ext.cols
+        }
+        if ext.end >= n {
+            break
+        }
+        i = ext.end + 1
+    }
+    if best > 2147483647 {
+        return 2147483647
+    }
+    return best as i32
+}
+
+/// Append `text` with every tab replaced by spaces up to the next multiple of
+/// `tab_columns` columns (clamped to 1-64), counted from the start of the line
+/// by display width. Returns `false`, appending nothing, only if the result
+/// would not fit (see `max_output`).
+pub fn expand_tabs(text: &[u8], tab_columns: i32, out: &mut bytes) -> bool {
+    let start = len(out)
+    let stop = clamp_i32(tab_columns, 1, 64) as i64
+    let n = len(text)
+    var i = 0
+    var col: i64 = 0
+    while i < n {
+        let u = unit_at(text, i)
+        if !fits(out, 64 + (u.size as i64)) {
+            rollback(out, start)
+            return false
+        }
+        if u.kind == 4 {
+            let step = stop - (col % stop)
+            spaces(out, step)
+            col += step
+        } else {
+            append_byte_slice(out, text[i:i + u.size])
+            if u.kind == 2 {
+                col = 0
+            } else {
+                col += u.cols as i64
+            }
+        }
+        i += u.size
+    }
+    return true
+}
+
+/// Append `text` cut to at most `max_columns` columns per line, with
+/// `ellipsis` (for example `"…"` or `"..."`) ending each line that was cut.
+/// Returns `false`, appending nothing, only if the result would not fit (see
+/// `max_output`).
+///   - A line that already fits is copied whole. A cut line keeps the longest
+///     prefix that leaves room for the ellipsis; if the ellipsis itself is
+///     wider than `max_columns` it is left out.
+///   - A character, a base character with the combining marks after it, and an
+///     escape sequence are never split.
+///   - Escape sequences before the cut are copied; those after it are dropped,
+///     but still decide what is active on the following lines.
+///   - Every output line is self-contained: colours, attributes and a
+///     hyperlink still active at the end of a line (or at the cut) are closed
+///     there with a reset, and opened again at the start of the next line that
+///     has text.
+///   - Lines are separated by line feeds, which are kept. A tab is copied and
+///     counted as in `width`.
+pub fn truncate(text: &[u8], max_columns: i32, ellipsis: &[u8], out: &mut bytes) -> bool {
+    let start = len(out)
+    let limit = clamp_i32(max_columns, 0, 65535) as i64
+    let ellipsis_cols = width(ellipsis) as i64
+    let ellipsis_len = len(ellipsis) as i64
+    var pen = pen_new()
+    let n = len(text)
+    var i = 0
+    while true {
+        let ext = line_extent(text, i)
+        if !fits(out, ((ext.end - i) as i64) + ellipsis_len + pen_cost(&pen) + 1) {
+            rollback(out, start)
+            return false
+        }
+        if ext.end > i {
+            var closed = false
+            pen_open(out, &pen)
+            if ext.cols <= limit {
+                append_byte_slice(out, text[i:ext.end])
+                track_escapes(&mut pen, text[i:ext.end])
+            } else {
+                var budget = limit
+                if ellipsis_cols <= limit {
+                    budget = limit - ellipsis_cols
+                }
+                var col: i64 = 0
+                var j = i
+                while j < ext.end {
+                    let u = unit_at(text, j)
+                    if u.kind == 1 {
+                        if !closed {
+                            append_byte_slice(out, text[j:j + u.size])
+                        }
+                        pen_track(&mut pen, text[j:j + u.size])
+                    } else if !closed {
+                        var cols = u.cols as i64
+                        if u.kind == 4 {
+                            cols = tab_advance(col)
+                        }
+                        if col + cols > budget {
+                            if ellipsis_cols <= limit {
+                                append_bytes(out, ellipsis)
+                            }
+                            pen_close(out, &pen)
+                            closed = true
+                        } else {
+                            append_byte_slice(out, text[j:j + u.size])
+                            col += cols
+                        }
+                    }
+                    j += u.size
+                }
+            }
+            if !closed {
+                pen_close(out, &pen)
+            }
+        }
+        if ext.end >= n {
+            break
+        }
+        push(out, '\n')
+        i = ext.end + 1
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Wrapping, padding and alignment
+// ---------------------------------------------------------------------------
+
+/// How `wrap` lays text out.
+///   - `columns`: the line width, indents included (clamped to 1-65535);
+///   - `indent`: spaces before the first line of each paragraph;
+///   - `hanging`: spaces before every other line of a paragraph; both indents
+///     are clamped so that at least one column is left for text;
+///   - `break_long`: split a word wider than a whole line across lines
+///     (`true`), or leave it on a line of its own, wider than `columns`
+///     (`false`).
+pub struct WrapOptions {
+    columns: i32,
+    indent: i32,
+    hanging: i32,
+    break_long: bool,
+}
+
+/// Options for wrapping to `columns` columns with no indents and long words
+/// broken.
+pub fn wrap_options(columns: i32) -> WrapOptions {
+    return WrapOptions { columns: columns, indent: 0, hanging: 0, break_long: true }
+}
+
+// What `wrap` knows about the line it is filling.
+struct WrapLine {
+    col: i64,
+    margin: i64,
+    begun: bool,
+}
+
+// Write the pending indent and re-apply the pen, once per line, just
+// before the first thing on it.
+fn wrap_begin(out: &mut bytes, pen: &Pen, line: &mut WrapLine) -> bool {
+    if line.begun {
+        return true
+    }
+    if !fits(out, line.margin + pen_cost(pen)) {
+        return false
+    }
+    spaces(out, line.margin)
+    pen_open(out, pen)
+    line.begun = true
+    return true
+}
+
+// End the line and start one indented by `margin`.
+fn wrap_break(out: &mut bytes, pen: &Pen, line: &mut WrapLine, margin: i64) -> bool {
+    if !fits(out, pen_cost(pen) + 1) {
+        return false
+    }
+    if line.begun {
+        pen_close(out, pen)
+    }
+    push(out, '\n')
+    line.col = margin
+    line.margin = margin
+    line.begun = false
+    return true
+}
+
+/// Append `text` word-wrapped to `opts.columns` columns, filling each line
+/// greedily. Returns `false`, appending nothing, only if the result would not
+/// fit (see `max_output`).
+///   - Words are separated by spaces and tabs. Spacing between two words on
+///     one line is kept (a tab becomes one space); spacing where a line is
+///     broken, and at the end of a line, is dropped. Spacing at the start of a
+///     paragraph is kept when the first word still fits after it.
+///   - Each line feed in `text` is kept and starts a new paragraph, so an
+///     empty line stays an empty line. No line feed is added at the end.
+///   - A word that does not fit in the rest of a line moves to the next one. A
+///     word wider than a whole line is then cut into line-sized pieces when
+///     `opts.break_long` is set, and otherwise left whole. A piece is never
+///     empty, so with a very narrow width a wide character can take a line
+///     wider than `columns`. A base character and its combining marks stay
+///     together.
+///   - Widths are display widths (`width`). Escape sequences take no columns
+///     and are never split. Every output line is self-contained: what is still
+///     active at a line's end is closed there with a reset, and opened again
+///     after the indent of the next line that has text.
+/// Time is linear in the text, plus the cost of re-opening the active style
+/// once per line.
+pub fn wrap(text: &[u8], opts: WrapOptions, out: &mut bytes) -> bool {
+    let start = len(out)
+    let columns = clamp_i32(opts.columns, 1, 65535) as i64
+    let first = clamp_i32(opts.indent, 0, (columns - 1) as i32) as i64
+    let rest = clamp_i32(opts.hanging, 0, (columns - 1) as i32) as i64
+    var pen = pen_new()
+    var line = WrapLine { col: first, margin: first, begun: false }
+    var has_word = false
+    var para_first = true
+    var gap: i64 = 0
+    let n = len(text)
+    var i = 0
+    var ok = true
+    while ok && i < n {
+        let u = unit_at(text, i)
+        if u.kind >= 3 {
+            gap += 1
+            i += 1
+            continue
+        }
+        if u.kind == 2 {
+            ok = wrap_break(out, &pen, &mut line, first)
+            has_word = false
+            para_first = true
+            gap = 0
+            i += 1
+            continue
+        }
+        // A word: the units up to the next space, tab, line feed or the end.
+        var e = i
+        var word_cols: i64 = 0
+        while e < n {
+            let v = unit_at(text, e)
+            if v.kind >= 2 {
+                break
+            }
+            word_cols += v.cols as i64
+            e += v.size
+        }
+        if !fits(out, ((e - i) as i64) + gap) {
+            ok = false
+            break
+        }
+        if word_cols == 0 {
+            // Nothing visible (escape sequences, zero-width characters):
+            // it joins the line where it stands and the spacing before it
+            // waits for the next word.
+            ok = wrap_begin(out, &pen, &mut line)
+            if ok {
+                append_byte_slice(out, text[i:e])
+                track_escapes(&mut pen, text[i:e])
+            }
+            i = e
+            continue
+        }
+        if has_word {
+            if line.col + gap + word_cols <= columns {
+                spaces(out, gap)
+                line.col += gap
+            } else {
+                ok = wrap_break(out, &pen, &mut line, rest)
+                has_word = false
+                para_first = false
+            }
+        }
+        if ok && !has_word {
+            ok = wrap_begin(out, &pen, &mut line)
+            if ok && para_first && line.col + gap + word_cols <= columns {
+                spaces(out, gap)
+                line.col += gap
+            }
+        }
+        gap = 0
+        if !ok {
+            break
+        }
+        if line.col + word_cols <= columns || !opts.break_long {
+            append_byte_slice(out, text[i:e])
+            track_escapes(&mut pen, text[i:e])
+            line.col += word_cols
+        } else {
+            var j = i
+            while ok && j < e {
+                let v = unit_at(text, j)
+                if v.kind == 1 {
+                    pen_track(&mut pen, text[j:j + v.size])
+                } else if v.cols > 0 && line.col + (v.cols as i64) > columns && line.col > line.margin {
+                    ok = wrap_break(out, &pen, &mut line, rest)
+                    if ok {
+                        ok = wrap_begin(out, &pen, &mut line)
+                    }
+                    para_first = false
+                }
+                if ok {
+                    append_byte_slice(out, text[j:j + v.size])
+                    line.col += v.cols as i64
+                }
+                j += v.size
+            }
+        }
+        has_word = true
+        i = e
+    }
+    if ok && line.begun {
+        if fits(out, pen_cost(&pen)) {
+            pen_close(out, &pen)
+        } else {
+            ok = false
+        }
+    }
+    if !ok {
+        rollback(out, start)
+    }
+    return ok
+}
+
+/// Where text goes in a field wider than it is.
+pub enum Align {
+    Left,
+    Right,
+    Center,
+}
+
+// 0 left, 1 right, 2 centre.
+fn align_kind(a: Align) -> i32 {
+    match a {
+        Left => { return 0 }
+        Right => { return 1 }
+        Center => { return 2 }
+    }
+}
+
+// Append one line (no line feed in it) padded with spaces to `columns`.
+// The caller has checked that `len(line) + columns` bytes fit.
+fn pad_line(line: &[u8], columns: i64, kind: i32, out: &mut bytes) {
+    var extra = columns - (width(line) as i64)
+    if extra < 0 {
+        extra = 0
+    }
+    var before: i64 = 0
+    if kind == 1 {
+        before = extra
+    } else if kind == 2 {
+        before = extra / 2
+    }
+    spaces(out, before)
+    append_bytes(out, line)
+    spaces(out, extra - before)
+}
+
+/// Append `text` padded with spaces to `columns` columns of display width: on
+/// the right for `Align::Left`, on the left for `Align::Right`, on both sides
+/// for `Align::Center` (the odd space goes on the right). Text already that
+/// wide or wider is copied unchanged. When `text` has several lines each one
+/// is padded. Returns `false`, appending nothing, only if the result would not
+/// fit (see `max_output`).
+pub fn pad(text: &[u8], columns: i32, align: Align, out: &mut bytes) -> bool {
+    let start = len(out)
+    let target = clamp_i32(columns, 0, 65535) as i64
+    let kind = align_kind(align)
+    let n = len(text)
+    var i = 0
+    while true {
+        let ext = line_extent(text, i)
+        if !fits(out, ((ext.end - i) as i64) + target + 1) {
+            rollback(out, start)
+            return false
+        }
+        pad_line(text[i:ext.end], target, kind, out)
+        if ext.end >= n {
+            break
+        }
+        push(out, '\n')
+        i = ext.end + 1
+    }
+    return true
+}
+
+/// Append `text` in exactly `columns` columns: cut with `truncate(text,
+/// columns, ellipsis, ...)` when it is wider, padded as `pad` does when it is
+/// narrower. Each line of a text with several lines is treated so. Returns
+/// `false`, appending nothing, only if the result would not fit (see
+/// `max_output`).
+pub fn fit(text: &[u8], columns: i32, align: Align, ellipsis: &[u8], out: &mut bytes) -> bool {
+    var cut: bytes = seq_new()
+    if !truncate(text, columns, ellipsis, &mut cut) {
+        return false
+    }
+    return pad(&cut, columns, align, out)
+}
+
+// ---------------------------------------------------------------------------
+// Tables
+// ---------------------------------------------------------------------------
+
+/// How a table is drawn.
+///   - `Plain`: no lines; columns are separated by two spaces and trailing
+///     spaces are removed;
+///   - `Ascii`: a grid of `+`, `-` and `|`;
+///   - `Unicode`: a grid of box-drawing characters;
+///   - `Markdown`: a pipe table, with the alignment row Markdown expects.
+pub enum Border {
+    Plain,
+    Ascii,
+    Unicode,
+    Markdown,
+}
+
+/// What happens to a cell wider than its column: `Wrap` continues it on
+/// further lines (as `wrap` does, breaking long words), `Truncate` cuts each
+/// of its lines and ends it with the table's ellipsis.
+pub enum Overflow {
+    Wrap,
+    Truncate,
+}
+
+/// One column of a `Table`: its header text, how its cells are aligned, the
+/// widest it may be in columns (`max_columns`, 0 for no limit of its own) and
+/// what happens to cells wider than that.
+pub struct Column {
+    header: bytes,
+    align: Align,
+    max_columns: i32,
+    overflow: Overflow,
+}
+
+/// One row of a `Table`: its cells from left to right. It may hold fewer cells
+/// than there are columns; the missing ones are empty.
+pub struct Row {
+    cells: [bytes],
+}
+
+/// A table: columns, rows of cells, and how to draw it. Make one with
+/// `new_table`, fill it with `add_column`, `add_row` and `add_cell`, and draw
+/// it with `render_table`. The drawing fields may be set directly:
+///   - `border`: the border style (`Border::Unicode` at first);
+///   - `max_columns`: the widest the whole table may be, 0 for no limit; the
+///     widest columns give way first (see `table_widths`);
+///   - `show_header`: whether the header row is drawn (`true` at first;
+///     Markdown always draws it);
+///   - `row_lines`: whether a line is drawn between body rows (`Ascii` and
+///     `Unicode` only);
+///   - `color`: whether `header_style` and `border_style` are applied (`false`
+///     at first; never in Markdown);
+///   - `header_style` (bold at first) and `border_style` (dim at first);
+///   - `ellipsis`: what ends a truncated cell line (`…` at first).
+pub struct Table {
+    columns: [Column],
+    rows: [Row],
+    border: Border,
+    max_columns: i32,
+    show_header: bool,
+    row_lines: bool,
+    color: bool,
+    header_style: Style,
+    border_style: Style,
+    ellipsis: bytes,
+}
+
+/// An empty table with the defaults listed at `Table`.
+pub fn new_table() -> Table {
+    var dots: bytes = seq_new()
+    append_str(&mut dots, "…")
+    return Table {
+        columns: seq_new(),
+        rows: seq_new(),
+        border: Border::Unicode,
+        max_columns: 0,
+        show_header: true,
+        row_lines: false,
+        color: false,
+        header_style: bold(style()),
+        border_style: dim(style()),
+        ellipsis: dots,
+    }
+}
+
+/// Add a column with the given header and alignment, no width limit and
+/// `Overflow::Wrap`. Returns its index (0 for the first).
+pub fn add_column(t: &mut Table, header: &[u8], align: Align) -> i32 {
+    var name: bytes = seq_new()
+    append_bytes(&mut name, header)
+    push(t.columns, Column { header: name, align: align, max_columns: 0, overflow: Overflow::Wrap })
+    return len(t.columns) - 1
+}
+
+/// Set the alignment of column `column`. Returns `false` if there is no such
+/// column.
+pub fn set_align(t: &mut Table, column: i32, align: Align) -> bool {
+    if column < 0 || column >= len(t.columns) {
+        return false
+    }
+    t.columns[column].align = align
+    return true
+}
+
+/// Limit column `column` to `max_columns` columns of text and choose what
+/// happens to wider cells. A limit of 0 or less removes the limit. Returns
+/// `false` if there is no such column.
+pub fn set_limit(t: &mut Table, column: i32, max_columns: i32, overflow: Overflow) -> bool {
+    if column < 0 || column >= len(t.columns) {
+        return false
+    }
+    t.columns[column].max_columns = clamp_i32(max_columns, 0, 65535)
+    t.columns[column].overflow = overflow
+    return true
+}
+
+/// Start a new, empty row. Returns its index (0 for the first).
+pub fn add_row(t: &mut Table) -> i32 {
+    push(t.rows, Row { cells: seq_new() })
+    return len(t.rows) - 1
+}
+
+/// Add a cell at the end of the last row (starting the first row if there is
+/// none). The text is copied, with tabs expanded to multiples of 8 columns
+/// from the start of the cell. It may hold line feeds (a cell of several
+/// lines) and escape sequences. A cell beyond the last column adds a column
+/// with an empty header, left-aligned.
+pub fn add_cell(t: &mut Table, text: &[u8]) {
+    if len(t.rows) == 0 {
+        push(t.rows, Row { cells: seq_new() })
+    }
+    var cell: bytes = seq_new()
+    if !expand_tabs(text, 8, &mut cell) {
+        append_bytes(&mut cell, text)
+    }
+    let last = len(t.rows) - 1
+    var count = 0
+    {
+        let row = &mut t.rows[last]
+        push(row.cells, cell)
+        count = len(row.cells)
+    }
+    while len(t.columns) < count {
+        push(t.columns, Column { header: seq_new(), align: Align::Left, max_columns: 0, overflow: Overflow::Wrap })
+    }
+}
+
+/// `add_cell` for text given as a `str`.
+pub fn add_cell_str(t: &mut Table, text: &str) {
+    var cell: bytes = seq_new()
+    append_str(&mut cell, text)
+    add_cell(t, &cell)
+}
+
+/// `add_cell` for an integer, written in decimal.
+pub fn add_cell_i64(t: &mut Table, value: i64) {
+    var cell: bytes = seq_new()
+    append_i64_decimal(&mut cell, value)
+    add_cell(t, &cell)
+}
+
+/// Whether `text` reads as a number: an optional `+` or `-`, digits that may
+/// be grouped with `,` or `_`, an optional `.` and more digits, and an
+/// optional `%`, with spaces allowed around it and escape sequences ignored.
+/// At least one digit is needed. Empty text is not a number.
+pub fn is_numeric(text: &[u8]) -> bool {
+    let n = len(text)
+    var i = 0
+    // 0 before the sign, 1 before the first digit, 2 in the integer
+    // digits, 3 after a group separator, 4 after the point, 5 in the
+    // fraction digits, 6 after the percent sign or a trailing space.
+    var state = 0
+    while i < n {
+        let b = text[i]
+        if b == 27 {
+            i += escape_len(text, i)
+            continue
+        }
+        i += 1
+        if b == ' ' {
+            if state == 0 || state == 6 {
+                continue
+            }
+            if state == 2 || state == 5 {
+                state = 6
+                continue
+            }
+            return false
+        }
+        if b >= '0' && b <= '9' {
+            if state <= 3 {
+                state = 2
+            } else if state == 4 || state == 5 {
+                state = 5
+            } else {
+                return false
+            }
+        } else if b == '+' || b == '-' {
+            if state != 0 {
+                return false
+            }
+            state = 1
+        } else if b == ',' || b == '_' {
+            if state != 2 {
+                return false
+            }
+            state = 3
+        } else if b == '.' {
+            if state != 2 {
+                return false
+            }
+            state = 4
+        } else if b == '%' {
+            if state != 2 && state != 5 {
+                return false
+            }
+            state = 6
+            // Only spaces may follow; a second `%` fails the digit tests.
+            while i < n && text[i] == ' ' {
+                i += 1
+            }
+            if i < n && text[i] != 27 {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    return state == 2 || state == 5 || state == 6
+}
+
+/// Right-align every column whose cells are all numbers (`is_numeric`),
+/// ignoring empty and missing cells; a column with no number in it is left
+/// alone. The headers are not looked at. Call it after the rows are added.
+pub fn align_numbers(t: &mut Table) {
+    let ncols = len(t.columns)
+    // 0: no cell seen, 1: only numbers, 2: something else.
+    var seen: [i32] = seq_new()
+    for c in 0..ncols {
+        push(seen, 0)
+    }
+    for r in 0..len(t.rows) {
+        let row = &t.rows[r]
+        for c in 0..len(row.cells) {
+            let cell = &row.cells[c]
+            if len(cell) > 0 && c < ncols {
+                if is_numeric(cell) {
+                    if seen[c] == 0 {
+                        seen[c] = 1
+                    }
+                } else {
+                    seen[c] = 2
+                }
+            }
+        }
+    }
+    for c in 0..ncols {
+        if seen[c] == 1 {
+            t.columns[c].align = Align::Right
+        }
+    }
+}
+
+// 0 plain, 1 ASCII, 2 Unicode, 3 Markdown.
+fn border_kind(b: Border) -> i32 {
+    match b {
+        Plain => { return 0 }
+        Ascii => { return 1 }
+        Unicode => { return 2 }
+        Markdown => { return 3 }
+    }
+}
+
+fn overflow_wraps(o: Overflow) -> bool {
+    match o {
+        Wrap => { return true }
+        Truncate => { return false }
+    }
+}
+
+// Whether the border and header styles are in effect.
+fn table_styled(t: &Table, kind: i32) -> bool {
+    return t.color && kind != 3
+}
+
+// Append a cell's text as it will be laid out. For Markdown, `|` becomes
+// `\|` and a line feed becomes `<br>`, since a pipe-table row is one line.
+fn cell_shape(text: &[u8], kind: i32, out: &mut bytes) {
+    if kind != 3 {
+        append_bytes(out, text)
+        return
+    }
+    for b in text {
+        if b == '|' {
+            append_str(out, "\\|")
+        } else if b == '\n' {
+            append_str(out, "<br>")
+        } else {
+            push(out, b)
+        }
+    }
+}
+
+// Append the text of the cell in row `r` (-1 for the header row) and
+// column `c`, shaped for the border style and, for a header, styled.
+fn cell_text(t: &Table, r: i32, c: i32, kind: i32, out: &mut bytes) {
+    if r < 0 {
+        let col = &t.columns[c]
+        if table_styled(t, kind) && !is_plain(t.header_style) && len(col.header) > 0 {
+            append_sgr(out, t.header_style)
+            append_bytes(out, &col.header)
+            append_reset(out)
+        } else {
+            cell_shape(&col.header, kind, out)
+        }
+        return
+    }
+    let row = &t.rows[r]
+    if c < len(row.cells) {
+        cell_shape(&row.cells[c], kind, out)
+    }
+}
+
+// The columns a border style spends on lines and spacing for `ncols`
+// columns.
+fn table_overhead(kind: i32, ncols: i32) -> i64 {
+    if kind == 0 {
+        return 2 * ((ncols as i64) - 1)
+    }
+    return 3 * (ncols as i64) + 1
+}
+
+// Narrow `widths` so that they sum to at most `budget`: every width above
+// a common level is lowered to it, and what is left over goes back one
+// column at a time, from the left, to the columns that were lowered. No
+// width is lowered below 1.
+fn shrink_widths(widths: &mut [i32], budget: i64) {
+    let n = len(widths)
+    var total: i64 = 0
+    var widest = 0
+    for i in 0..n {
+        total += widths[i] as i64
+        if widths[i] > widest {
+            widest = widths[i]
+        }
+    }
+    if total <= budget || widest <= 1 {
+        return
+    }
+    // The highest level whose capped sum fits, found by bisection.
+    var lo = 1
+    var hi = widest
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        var sum: i64 = 0
+        for i in 0..n {
+            if widths[i] < mid {
+                sum += widths[i] as i64
+            } else {
+                sum += mid as i64
+            }
+        }
+        if sum <= budget {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    var sum: i64 = 0
+    for i in 0..n {
+        if widths[i] < lo {
+            sum += widths[i] as i64
+        } else {
+            sum += lo as i64
+        }
+    }
+    var spare = budget - sum
+    for i in 0..n {
+        if widths[i] > lo {
+            widths[i] = lo
+            if spare > 0 {
+                widths[i] = lo + 1
+                spare -= 1
+            }
+        }
+    }
+}
+
+/// Append to `widths` the text width, in columns, that `render_table` gives
+/// each column of `t`.
+///   - A column starts as wide as its widest cell line or header (the header
+///     only when it is drawn).
+///   - A column with a limit (`set_limit`) is no wider than the limit.
+///   - If the table would then be wider than `t.max_columns` (and that is not
+///     0), the widest columns are narrowed first: every column above a common
+///     width is brought down to it, and columns already narrower keep their
+///     width. No column that has text goes below 1, so a very small
+///     `max_columns` can still be exceeded.
+///   - For `Border::Markdown` the limits and `max_columns` are ignored and
+///     every column is at least 3 wide.
+/// A border adds to these: `Plain` 2 columns between columns; `Ascii`,
+/// `Unicode` and `Markdown` 3 per column plus 1.
+pub fn table_widths(t: &Table, widths: &mut [i32]) {
+    let ncols = len(t.columns)
+    let kind = border_kind(t.border)
+    let first = len(widths)
+    for c in 0..ncols {
+        var w = 0
+        if t.show_header || kind == 3 {
+            var head: bytes = seq_new()
+            cell_text(t, -1, c, kind, &mut head)
+            w = width(&head)
+        }
+        push(widths, w)
+    }
+    for r in 0..len(t.rows) {
+        let row = &t.rows[r]
+        for c in 0..len(row.cells) {
+            var w = 0
+            if kind == 3 {
+                var shaped: bytes = seq_new()
+                cell_shape(&row.cells[c], kind, &mut shaped)
+                w = width(&shaped)
+            } else {
+                w = width(&row.cells[c])
+            }
+            if w > widths[first + c] {
+                widths[first + c] = w
+            }
+        }
+    }
+    if kind == 3 {
+        for c in 0..ncols {
+            if widths[first + c] < 3 {
+                widths[first + c] = 3
+            }
+        }
+        return
+    }
+    var own: [i32] = seq_new()
+    for c in 0..ncols {
+        var w = clamp_i32(widths[first + c], 0, 65535)
+        let cap = t.columns[c].max_columns
+        if cap > 0 && w > cap {
+            w = cap
+        }
+        push(own, w)
+    }
+    if t.max_columns > 0 {
+        shrink_widths(&mut own, (t.max_columns as i64) - table_overhead(kind, ncols))
+    }
+    for c in 0..ncols {
+        widths[first + c] = own[c]
+    }
+}
+
+// The lines of one laid-out cell.
+struct CellLines {
+    lines: [bytes],
+}
+
+// Append each line of `text` (line feeds outside escape sequences
+// separate them) to `lines`.
+fn split_lines(text: &[u8], lines: &mut [bytes]) {
+    let n = len(text)
+    var i = 0
+    while i < n {
+        let ext = line_extent(text, i)
+        var line: bytes = seq_new()
+        append_byte_slice(&mut line, text[i:ext.end])
+        push(lines, line)
+        if ext.end >= n {
+            break
+        }
+        i = ext.end + 1
+    }
+}
+
+// Lay one cell out in `columns` columns, appending its lines to `lines`.
+fn layout_cell(text: &[u8], columns: i32, wraps: bool, ellipsis: &[u8], lines: &mut [bytes]) -> bool {
+    var shaped: bytes = seq_new()
+    var ok = true
+    if wraps {
+        ok = wrap(text, wrap_options(columns), &mut shaped)
+    } else {
+        ok = truncate(text, columns, ellipsis, &mut shaped)
+    }
+    if ok {
+        split_lines(&shaped, lines)
+    }
+    return ok
+}
+
+// Append a border piece, in the border style when styles are on.
+fn table_piece(t: &Table, kind: i32, piece: &str, out: &mut bytes) {
+    if table_styled(t, kind) && !is_plain(t.border_style) {
+        append_sgr(out, t.border_style)
+        append_str(out, piece)
+        append_reset(out)
+    } else {
+        append_str(out, piece)
+    }
+}
+
+// Append a horizontal line of an ASCII or Unicode grid. `place` is 0 for
+// the top, 1 for a line between rows and 2 for the bottom.
+fn table_rule(t: &Table, widths: &[i32], kind: i32, place: i32, out: &mut bytes) -> bool {
+    let ncols = len(widths)
+    var need: i64 = 128
+    for c in 0..ncols {
+        need += 3 * ((widths[c] as i64) + 3)
+    }
+    if !fits(out, need) {
+        return false
+    }
+    let styled = table_styled(t, kind) && !is_plain(t.border_style)
+    if styled {
+        append_sgr(out, t.border_style)
+    }
+    for c in 0..ncols {
+        if kind == 1 {
+            push(out, '+')
+            repeat_str(out, "-", (widths[c] as i64) + 2)
+        } else {
+            if c > 0 {
+                if place == 0 {
+                    append_str(out, "┬")
+                } else if place == 1 {
+                    append_str(out, "┼")
+                } else {
+                    append_str(out, "┴")
+                }
+            } else if place == 0 {
+                append_str(out, "┌")
+            } else if place == 1 {
+                append_str(out, "├")
+            } else {
+                append_str(out, "└")
+            }
+            repeat_str(out, "─", (widths[c] as i64) + 2)
+        }
+    }
+    if kind == 1 {
+        push(out, '+')
+    } else if place == 0 {
+        append_str(out, "┐")
+    } else if place == 1 {
+        append_str(out, "┤")
+    } else {
+        append_str(out, "┘")
+    }
+    if styled {
+        append_reset(out)
+    }
+    push(out, '\n')
+    return true
+}
+
+// Append the alignment row of a Markdown table.
+fn markdown_rule(t: &Table, widths: &[i32], out: &mut bytes) -> bool {
+    let ncols = len(widths)
+    var need: i64 = 8
+    for c in 0..ncols {
+        need += (widths[c] as i64) + 3
+    }
+    if !fits(out, need) {
+        return false
+    }
+    push(out, '|')
+    for c in 0..ncols {
+        let kind = align_kind(t.columns[c].align)
+        let w = widths[c] as i64
+        push(out, ' ')
+        if kind == 0 {
+            repeat_str(out, "-", w)
+        } else if kind == 1 {
+            repeat_str(out, "-", w - 1)
+            push(out, ':')
+        } else {
+            push(out, ':')
+            repeat_str(out, "-", w - 2)
+            push(out, ':')
+        }
+        append_str(out, " |")
+    }
+    push(out, '\n')
+    return true
+}
+
+// Append row `r` (-1 for the header row): as many output lines as its
+// tallest cell has.
+fn table_row(t: &Table, r: i32, widths: &[i32], kind: i32, out: &mut bytes) -> bool {
+    let ncols = len(widths)
+    var cells: [CellLines] = seq_new()
+    var height = 1
+    var fixed: i64 = 16
+    for c in 0..ncols {
+        var text: bytes = seq_new()
+        cell_text(t, r, c, kind, &mut text)
+        var cell = CellLines { lines: seq_new() }
+        if kind == 3 {
+            push(cell.lines, text)
+        } else {
+            let wraps = overflow_wraps(t.columns[c].overflow)
+            if !layout_cell(&text, widths[c], wraps, &t.ellipsis, &mut cell.lines) {
+                return false
+            }
+        }
+        if len(cell.lines) > height {
+            height = len(cell.lines)
+        }
+        push(cells, cell)
+        fixed += (widths[c] as i64) + 128
+    }
+    var bar = "|"
+    if kind == 2 {
+        bar = "│"
+    }
+    for k in 0..height {
+        var need = fixed
+        for c in 0..ncols {
+            let cell = &cells[c]
+            if k < len(cell.lines) {
+                let line = &cell.lines[k]
+                need += len(line) as i64
+            }
+        }
+        if !fits(out, need) {
+            return false
+        }
+        let line_start = len(out)
+        if kind != 0 {
+            table_piece(t, kind, &bar, out)
+        }
+        for c in 0..ncols {
+            if kind != 0 {
+                push(out, ' ')
+            } else if c > 0 {
+                append_str(out, "  ")
+            }
+            let cell = &cells[c]
+            let align = align_kind(t.columns[c].align)
+            if k < len(cell.lines) {
+                pad_line(&cell.lines[k], widths[c] as i64, align, out)
+            } else {
+                spaces(out, widths[c] as i64)
+            }
+            if kind != 0 {
+                push(out, ' ')
+                table_piece(t, kind, &bar, out)
+            }
+        }
+        if kind == 0 {
+            while len(out) > line_start && out[len(out) - 1] == ' ' {
+                pop(out)
+            }
+        }
+        push(out, '\n')
+    }
+    return true
+}
+
+/// Append the table, one line feed after every line. Returns `false`,
+/// appending nothing, only if the result would not fit (see `max_output`). A
+/// table with no columns appends nothing.
+///   - Column widths are those of `table_widths`. A cell line is padded to its
+///     column by display width and aligned as the column says; a cell wider
+///     than its column is wrapped or truncated as the column says; a cell of
+///     several lines makes its row that tall, the other cells being padded
+///     below.
+///   - `Plain`: the header row (if drawn) and the rows, columns two spaces
+///     apart.
+///   - `Ascii` and `Unicode`: a line above, a line under the header (if it is
+///     drawn and there are rows), a line between rows if `row_lines` is set,
+///     and a line below; every cell has one space on each side.
+///   - `Markdown`: the header row, the alignment row (`---`, `--:` or `:-:`
+///     stretched to the column), and one line per row; in cells `|` is written
+///     `\|` and a line feed `<br>`.
+///   - Escape sequences in cells are kept and take no columns. A style or
+///     hyperlink a cell line leaves open is closed at the end of that line, so
+///     it cannot run into the border (not in Markdown, where cells are copied
+///     as they are).
+/// The output is the same for the same table. Time is linear in the size of
+/// the output plus the cells.
+pub fn render_table(t: &Table, out: &mut bytes) -> bool {
+    let start = len(out)
+    let ncols = len(t.columns)
+    if ncols == 0 {
+        return true
+    }
+    let kind = border_kind(t.border)
+    let grid = kind == 1 || kind == 2
+    let nrows = len(t.rows)
+    var widths: [i32] = seq_new()
+    table_widths(t, &mut widths)
+    var ok = true
+    if grid {
+        ok = table_rule(t, &widths, kind, 0, out)
+    }
+    if ok && (t.show_header || kind == 3) {
+        ok = table_row(t, -1, &widths, kind, out)
+        if ok && kind == 3 {
+            ok = markdown_rule(t, &widths, out)
+        }
+        if ok && grid && nrows > 0 {
+            ok = table_rule(t, &widths, kind, 1, out)
+        }
+    }
+    for r in 0..nrows {
+        if ok && grid && t.row_lines && r > 0 {
+            ok = table_rule(t, &widths, kind, 1, out)
+        }
+        if ok {
+            ok = table_row(t, r, &widths, kind, out)
+        }
+    }
+    if ok && grid {
+        ok = table_rule(t, &widths, kind, 2, out)
+    }
+    if !ok {
+        rollback(out, start)
+    }
+    return ok
+}
+
+// ---------------------------------------------------------------------------
+// Numbers for people: sizes, counts, durations, rates
+// ---------------------------------------------------------------------------
+
+fn append_two_digits(out: &mut bytes, v: i64) {
+    push(out, ('0' + ((v / 10) % 10)) as u8)
+    push(out, ('0' + (v % 10)) as u8)
+}
+
+// Append `n >= 0` scaled by powers of `base` (1000 or 1024) with one
+// decimal, rounded to nearest with halves up, and report the power used
+// (0 to 6). Below `base` the number is written whole.
+fn append_scaled(out: &mut bytes, n: i64, base: i64) -> i32 {
+    if n < base {
+        append_i64_decimal(out, n)
+        return 0
+    }
+    var unit = base
+    var power = 1
+    while power < 6 && n / unit >= base {
+        unit = unit * base
+        power += 1
+    }
+    // Tenths, exactly: (r * 10 + unit / 2) / unit without overflow.
+    var tenths = (n / unit) * 10 + ((n % unit) * 5 + unit / 4) / (unit / 2)
+    if tenths >= base * 10 && power < 6 {
+        tenths = 10
+        power += 1
+    }
+    append_i64_decimal(out, tenths / 10)
+    push(out, '.')
+    push(out, ('0' + (tenths % 10)) as u8)
+    return power
+}
+
+fn magnitude(n: i64) -> i64 {
+    if n >= 0 {
+        return n
+    }
+    let lowest: i64 = -9223372036854775807
+    if n < lowest {
+        return 9223372036854775807
+    }
+    return -n
+}
+
+fn append_binary_unit(out: &mut bytes, power: i32) {
+    if power == 0 {
+        append_str(out, "B")
+    } else if power == 1 {
+        append_str(out, "KiB")
+    } else if power == 2 {
+        append_str(out, "MiB")
+    } else if power == 3 {
+        append_str(out, "GiB")
+    } else if power == 4 {
+        append_str(out, "TiB")
+    } else if power == 5 {
+        append_str(out, "PiB")
+    } else {
+        append_str(out, "EiB")
+    }
+}
+
+/// Append a byte count for people, in binary (IEC) units: `0 B`, `1023 B`,
+/// `1.0 KiB`, `1.5 MiB`, up to `8.0 EiB`. From 1024 up there is one decimal,
+/// rounded to the nearest tenth (halves up; 1048575 is `1.0 MiB`). A negative
+/// count is written with a `-` in front. At most 11 bytes.
+pub fn append_size(out: &mut bytes, bytes_count: i64) {
+    if bytes_count < 0 {
+        push(out, '-')
+    }
+    let power = append_scaled(out, magnitude(bytes_count), 1024)
+    push(out, ' ')
+    append_binary_unit(out, power)
+}
+
+/// Append a count for people, in decimal units: `0`, `999`, `1.0k`, `1.5M`,
+/// then `G`, `T`, `P` and `E`. From 1000 up there is one decimal, rounded to
+/// the nearest tenth (halves up; 999950 is `1.0M`). A negative count is
+/// written with a `-` in front. At most 7 bytes.
+pub fn append_count(out: &mut bytes, count: i64) {
+    if count < 0 {
+        push(out, '-')
+    }
+    let power = append_scaled(out, magnitude(count), 1000)
+    if power == 1 {
+        push(out, 'k')
+    } else if power == 2 {
+        push(out, 'M')
+    } else if power == 3 {
+        push(out, 'G')
+    } else if power == 4 {
+        push(out, 'T')
+    } else if power == 5 {
+        push(out, 'P')
+    } else if power == 6 {
+        push(out, 'E')
+    }
+}
+
+/// Append a length of time given in milliseconds, in the two largest units
+/// that matter: `0ms`, `999ms`, `1.0s`, `9.9s`, `10s`, `59s`, `1m00s`,
+/// `59m59s`, `1h00m`, `23h59m`, `1d00h`. Smaller parts are dropped, not
+/// rounded. A negative time is written as `0ms`.
+pub fn append_duration(out: &mut bytes, millis: i64) {
+    if millis < 1000 {
+        if millis < 0 {
+            append_str(out, "0ms")
+            return
+        }
+        append_i64_decimal(out, millis)
+        append_str(out, "ms")
+        return
+    }
+    let secs = millis / 1000
+    if secs < 10 {
+        append_i64_decimal(out, secs)
+        push(out, '.')
+        push(out, ('0' + ((millis % 1000) / 100)) as u8)
+        push(out, 's')
+    } else if secs < 60 {
+        append_i64_decimal(out, secs)
+        push(out, 's')
+    } else if secs < 3600 {
+        append_i64_decimal(out, secs / 60)
+        push(out, 'm')
+        append_two_digits(out, secs % 60)
+        push(out, 's')
+    } else if secs < 86400 {
+        append_i64_decimal(out, secs / 3600)
+        push(out, 'h')
+        append_two_digits(out, (secs % 3600) / 60)
+        push(out, 'm')
+    } else {
+        append_i64_decimal(out, secs / 86400)
+        push(out, 'd')
+        append_two_digits(out, (secs % 86400) / 3600)
+        push(out, 'h')
+    }
+}
+
+fn append_clock_seconds(out: &mut bytes, secs: i64) {
+    if secs >= 3600 {
+        append_i64_decimal(out, secs / 3600)
+        push(out, ':')
+        append_two_digits(out, (secs % 3600) / 60)
+    } else {
+        append_i64_decimal(out, secs / 60)
+    }
+    push(out, ':')
+    append_two_digits(out, secs % 60)
+}
+
+/// Append a length of time given in milliseconds as a clock reading: `M:SS`
+/// below one hour (`0:03`, `59:59`), `H:MM:SS` from there (`1:00:00`,
+/// `100:00:00`). Parts of a second are dropped. A negative time is written as
+/// `0:00`.
+pub fn append_clock(out: &mut bytes, millis: i64) {
+    if millis < 0 {
+        append_str(out, "0:00")
+        return
+    }
+    append_clock_seconds(out, millis / 1000)
+}
+
+// `x` as an integer, truncated; the nearest end of the range when it is
+// outside it, and 0 for NaN.
+fn f64_to_i64(x: f64) -> i64 {
+    if x != x {
+        return 0
+    }
+    if x >= 9.2e18 {
+        return 9223372036854775807
+    }
+    if x <= -9.2e18 {
+        return -9223372036854775807
+    }
+    return x as i64
+}
+
+/// Append a rate: `amount` things done in `elapsed_millis`. With `as_bytes`
+/// the amount is a byte count and the rate is written like `append_size` (`1.2
+/// MiB/s`); otherwise it is a plain count, with one decimal below 1000 a
+/// second (`0.5/s`, `12.0/s`) and like `append_count` from there (`1.2k/s`).
+/// When no rate can be given (`elapsed_millis` is 0 or less, or `amount` is
+/// negative) it appends `-- B/s` or `--/s`.
+pub fn append_rate(out: &mut bytes, amount: i64, elapsed_millis: i64, as_bytes: bool) {
+    if elapsed_millis <= 0 || amount < 0 {
+        if as_bytes {
+            append_str(out, "-- B/s")
+        } else {
+            append_str(out, "--/s")
+        }
+        return
+    }
+    let per_second = (amount as f64) * 1000.0 / (elapsed_millis as f64)
+    if as_bytes {
+        append_size(out, f64_to_i64(std::floor(per_second + 0.5)))
+    } else {
+        let tenths = f64_to_i64(std::floor(per_second * 10.0 + 0.5))
+        if tenths < 10000 {
+            append_i64_decimal(out, tenths / 10)
+            push(out, '.')
+            push(out, ('0' + (tenths % 10)) as u8)
+        } else {
+            append_count(out, f64_to_i64(std::floor(per_second + 0.5)))
+        }
+    }
+    append_str(out, "/s")
+}
+
+// ---------------------------------------------------------------------------
+// Progress and status lines
+// ---------------------------------------------------------------------------
+
+/// What a progress bar is drawn with.
+///   - `Ascii`: `[#####-----]`;
+///   - `Blocks`: `█████░░░░░`, full blocks and light shade, no brackets;
+///   - `Smooth`: `|███▌    |`, full blocks and one partial block in eighths of
+///     a cell, so the bar moves eight times as finely.
+pub enum BarChars {
+    Ascii,
+    Blocks,
+    Smooth,
+}
+
+// 0 ASCII, 1 blocks, 2 smooth.
+fn bar_kind(chars: BarChars) -> i32 {
+    match chars {
+        Ascii => { return 0 }
+        Blocks => { return 1 }
+        Smooth => { return 2 }
+    }
+}
+
+// floor(units * done / total) for 0 <= done < 10 * total and
+// 0 <= units < 2^19. Totals of 2^44 and above are halved, with `done`,
+// until they are below it, so the product cannot overflow; a `done`
+// below the total stays below it, so only a finished count reads as full.
+fn portion(units: i64, done: i64, total: i64) -> i64 {
+    var d = done
+    var t = total
+    while t >= 17592186044416 {
+        d = d >> 1
+        t = t >> 1
+    }
+    if done < total && d >= t {
+        d = t - 1
+    }
+    return units * d / t
+}
+
+// The cells inside a bar of `columns` columns, and its brackets.
+fn bar_inner(columns: i32, kind: i32) -> i64 {
+    let cols = clamp_i32(columns, 0, 65535) as i64
+    if kind == 1 {
+        return cols
+    }
+    if cols < 2 {
+        return 0
+    }
+    return cols - 2
+}
+
+fn bar_open(out: &mut bytes, kind: i32) {
+    if kind == 0 {
+        push(out, '[')
+    } else if kind == 2 {
+        push(out, '|')
+    }
+}
+
+fn bar_close(out: &mut bytes, kind: i32) {
+    if kind == 0 {
+        push(out, ']')
+    } else if kind == 2 {
+        push(out, '|')
+    }
+}
+
+fn bar_cells(out: &mut bytes, kind: i32, filled: bool, count: i64) {
+    if kind == 0 {
+        if filled {
+            repeat_str(out, "#", count)
+        } else {
+            repeat_str(out, "-", count)
+        }
+    } else if filled {
+        repeat_str(out, "█", count)
+    } else if kind == 1 {
+        repeat_str(out, "░", count)
+    } else {
+        spaces(out, count)
+    }
+}
+
+/// Append a progress bar exactly `columns` columns wide showing `done` out of
+/// `total`. `Ascii` and `Smooth` spend two of the columns on brackets, so for
+/// them `columns` below 2 counts as 2. `done` is clamped to `0..total`; the
+/// filled part is rounded down, so the bar is full only when `done >= total`.
+/// With `total` 0 or less the bar is empty (see `append_bar_unknown`). Returns
+/// `false`, appending nothing, only if the result would not fit (see
+/// `max_output`).
+pub fn append_bar(out: &mut bytes, done: i64, total: i64, columns: i32, chars: BarChars) -> bool {
+    let kind = bar_kind(chars)
+    let inner = bar_inner(columns, kind)
+    if !fits(out, inner * 3 + 2) {
+        return false
+    }
+    var eighths: i64 = 0
+    if total > 0 && done > 0 {
+        if done >= total {
+            eighths = inner * 8
+        } else {
+            eighths = portion(inner * 8, done, total)
+        }
+    }
+    let full = eighths / 8
+    bar_open(out, kind)
+    bar_cells(out, kind, true, full)
+    var rest = inner - full
+    let part = eighths % 8
+    if kind == 2 && part > 0 {
+        if part == 1 {
+            append_str(out, "▏")
+        } else if part == 2 {
+            append_str(out, "▎")
+        } else if part == 3 {
+            append_str(out, "▍")
+        } else if part == 4 {
+            append_str(out, "▌")
+        } else if part == 5 {
+            append_str(out, "▋")
+        } else if part == 6 {
+            append_str(out, "▊")
+        } else {
+            append_str(out, "▉")
+        }
+        rest -= 1
+    }
+    bar_cells(out, kind, false, rest)
+    bar_close(out, kind)
+    return true
+}
+
+/// Append a bar exactly `columns` columns wide for work whose total is not
+/// known: a filled segment a quarter of the bar long (at least one cell) that
+/// moves one cell per `tick`, from the left end to the right end and back.
+/// `tick` may be any number, negative included; the caller usually passes
+/// elapsed milliseconds divided by a frame time. Returns `false`, appending
+/// nothing, only if the result would not fit (see `max_output`).
+pub fn append_bar_unknown(out: &mut bytes, tick: i64, columns: i32, chars: BarChars) -> bool {
+    let kind = bar_kind(chars)
+    let inner = bar_inner(columns, kind)
+    if !fits(out, inner * 3 + 2) {
+        return false
+    }
+    var segment = inner / 4
+    if segment < 1 && inner > 0 {
+        segment = 1
+    }
+    let span = inner - segment
+    var at: i64 = 0
+    if span > 0 {
+        let period = span * 2
+        let phase = ((tick % period) + period) % period
+        if phase <= span {
+            at = phase
+        } else {
+            at = period - phase
+        }
+    }
+    bar_open(out, kind)
+    bar_cells(out, kind, false, at)
+    bar_cells(out, kind, true, segment)
+    bar_cells(out, kind, false, span - at)
+    bar_close(out, kind)
+    return true
+}
+
+/// Append the percentage of `done` out of `total` in exactly 4 columns,
+/// right-aligned: `  0%`, ` 50%`, `100%`. It is rounded down, so 100 appears
+/// only when `done >= total`; more than the total shows more than 100, up to
+/// `999%`. With `total` 0 or less it appends ` --%`.
+pub fn append_percent(out: &mut bytes, done: i64, total: i64) {
+    if total <= 0 {
+        append_str(out, " --%")
+        return
+    }
+    var percent: i64 = 0
+    if done > 0 {
+        if done / 10 >= total {
+            percent = 999
+        } else {
+            percent = portion(100, done, total)
+            if percent > 999 {
+                percent = 999
+            }
+        }
+    }
+    if percent < 100 {
+        push(out, ' ')
+    }
+    if percent < 10 {
+        push(out, ' ')
+    }
+    append_i64_decimal(out, percent)
+    push(out, '%')
+}
+
+/// A set of spinner frames: `Line` is `| / - \` (4 frames, ASCII), `Dots` is
+/// ten braille patterns, `Circle` is four half-filled circles. Every frame is
+/// one column wide.
+pub enum Spinner {
+    Line,
+    Dots,
+    Circle,
+}
+
+/// The number of frames `spinner` has.
+pub fn spinner_frames(spinner: Spinner) -> i32 {
+    match spinner {
+        Line => { return 4 }
+        Dots => { return 10 }
+        Circle => { return 4 }
+    }
+}
+
+/// Append frame `index` of `spinner`. The index wraps around, so any number is
+/// valid, negative included; pass a counter, or elapsed milliseconds divided
+/// by a frame time (80 to 120 ms reads well).
+pub fn append_spinner(out: &mut bytes, spinner: Spinner, index: i64) {
+    let count = spinner_frames(spinner) as i64
+    let k = ((index % count) + count) % count
+    match spinner {
+        Line => {
+            if k == 0 {
+                push(out, '|')
+            } else if k == 1 {
+                push(out, '/')
+            } else if k == 2 {
+                push(out, '-')
+            } else {
+                push(out, '\\')
+            }
+        }
+        Dots => {
+            if k == 0 {
+                append_str(out, "⠋")
+            } else if k == 1 {
+                append_str(out, "⠙")
+            } else if k == 2 {
+                append_str(out, "⠹")
+            } else if k == 3 {
+                append_str(out, "⠸")
+            } else if k == 4 {
+                append_str(out, "⠼")
+            } else if k == 5 {
+                append_str(out, "⠴")
+            } else if k == 6 {
+                append_str(out, "⠦")
+            } else if k == 7 {
+                append_str(out, "⠧")
+            } else if k == 8 {
+                append_str(out, "⠇")
+            } else {
+                append_str(out, "⠏")
+            }
+        }
+        Circle => {
+            if k == 0 {
+                append_str(out, "◐")
+            } else if k == 1 {
+                append_str(out, "◓")
+            } else if k == 2 {
+                append_str(out, "◑")
+            } else {
+                append_str(out, "◒")
+            }
+        }
+    }
+}
+
+/// Which pieces `append_progress` writes, in this order, and how.
+///   - `bar`, `bar_columns`, `chars`: the bar, its width in columns and its
+///     characters;
+///   - `percent`: the percentage, 4 columns;
+///   - `count`: `done/total`;
+///   - `rate`: the average rate since the start;
+///   - `eta`: `ETA` and the estimated time left;
+///   - `elapsed`: the time spent so far, as a clock reading;
+///   - `as_bytes`: `done` and `total` are byte counts, written in binary
+///     units; otherwise plain numbers.
+pub struct ProgressOptions {
+    bar: bool,
+    bar_columns: i32,
+    chars: BarChars,
+    percent: bool,
+    count: bool,
+    rate: bool,
+    eta: bool,
+    elapsed: bool,
+    as_bytes: bool,
+}
+
+/// The default progress line: a 22-column ASCII bar (20 cells), the
+/// percentage, the count and the time left; no rate, no elapsed time, plain
+/// numbers.
+pub fn progress_options() -> ProgressOptions {
+    return ProgressOptions {
+        bar: true,
+        bar_columns: 22,
+        chars: BarChars::Ascii,
+        percent: true,
+        count: true,
+        rate: false,
+        eta: true,
+        elapsed: false,
+        as_bytes: false,
+    }
+}
+
+// Append `n >= 0` in units of `unit` (a power of 1024): whole when
+// `decimal` is false, otherwise with one decimal; rounded to nearest when
+// `nearest` is set and down otherwise.
+fn append_in_unit(out: &mut bytes, n: i64, unit: i64, decimal: bool, nearest: bool) {
+    if unit <= 1 {
+        append_i64_decimal(out, n)
+        return
+    }
+    let whole = n / unit
+    let part = n % unit
+    if !decimal {
+        if nearest && part >= unit / 2 {
+            append_i64_decimal(out, whole + 1)
+        } else {
+            append_i64_decimal(out, whole)
+        }
+        return
+    }
+    var tenths = whole * 10
+    if nearest {
+        tenths += (part * 5 + unit / 4) / (unit / 2)
+    } else {
+        tenths += (part * 5) / (unit / 2)
+    }
+    append_i64_decimal(out, tenths / 10)
+    push(out, '.')
+    push(out, ('0' + (tenths % 10)) as u8)
+}
+
+// Append the `done/total` piece of a progress line.
+fn append_progress_count(out: &mut bytes, done: i64, total: i64, as_bytes: bool) {
+    var d = done
+    if d < 0 {
+        d = 0
+    }
+    if total <= 0 {
+        if as_bytes {
+            append_size(out, d)
+        } else {
+            append_i64_decimal(out, d)
+        }
+        return
+    }
+    // The largest unit in which the total is at least 10, so that three
+    // or four digits show; one decimal while the total is below 100 units.
+    var unit: i64 = 1
+    var power = 0
+    if as_bytes {
+        while power < 6 && total / unit >= 10240 {
+            unit = unit * 1024
+            power += 1
+        }
+    }
+    let decimal = power > 0 && total / unit < 100
+    var total_text: bytes = seq_new()
+    append_in_unit(&mut total_text, total, unit, decimal, true)
+    var done_text: bytes = seq_new()
+    append_in_unit(&mut done_text, d, unit, decimal, d >= total)
+    spaces(out, (len(total_text) - len(done_text)) as i64)
+    append_bytes(out, &done_text)
+    push(out, '/')
+    append_bytes(out, &total_text)
+    if as_bytes {
+        push(out, ' ')
+        append_binary_unit(out, power)
+    }
+}
+
+// Append the time-left piece of a progress line.
+fn append_eta(out: &mut bytes, done: i64, total: i64, elapsed_millis: i64) {
+    append_str(out, "ETA ")
+    if total <= 0 || done <= 0 || elapsed_millis <= 0 {
+        append_str(out, "--:--")
+        return
+    }
+    if done >= total {
+        append_str(out, "0:00")
+        return
+    }
+    let left = ((total - done) as f64) * (elapsed_millis as f64) / (done as f64)
+    append_clock_seconds(out, f64_to_i64(std::ceil(left / 1000.0)))
+}
+
+/// Append one progress line (no line feed) for `done` out of `total` after
+/// `elapsed_millis`, made of the pieces `opts` selects, one space apart, for
+/// example `[##########----------]  50% 512/1024 KiB 1.2 MiB/s ETA 0:03`. The
+/// library reads no clock: pass the milliseconds since the work began, from
+/// `net::monotonic_millis()`. Returns `false`, appending nothing, only if the
+/// result would not fit (see `max_output`).
+///   - Bar: `append_bar`; when `total` is 0 or less (not known),
+///     `append_bar_unknown` with one tick per 100 ms of `elapsed_millis`.
+///   - Percentage: `append_percent`, always 4 columns.
+///   - Count: `done/total`, with `done` padded on the left to the width of the
+///     total. For bytes both are in one binary unit, the largest in which the
+///     total is at least 10 (with one decimal while the total is below 100 of
+///     it), `done` rounded down until it reaches the total: `512/1024 KiB`,
+///     `12.5/50.0 MiB`. With no total, `done` alone (`append_size` for bytes).
+///   - Rate: `append_rate(done, elapsed_millis)`.
+///   - Time left: `ETA M:SS`, the elapsed time scaled by what is left over
+///     what is done, rounded up to a second; `ETA 0:00` once `done >= total`;
+///     `ETA --:--` when there is no total, nothing done or no time elapsed.
+///   - Elapsed: `append_clock(elapsed_millis)`.
+/// The bar and the percentage keep their width from one call to the next; the
+/// other pieces can change width as numbers grow, so redraw with
+/// `append_clear_line`.
+pub fn append_progress(out: &mut bytes, done: i64, total: i64, elapsed_millis: i64, opts: ProgressOptions) -> bool {
+    if !fits(out, 3 * (clamp_i32(opts.bar_columns, 0, 65535) as i64) + 256) {
+        return false
+    }
+    var elapsed = elapsed_millis
+    if elapsed < 0 {
+        elapsed = 0
+    }
+    var pieces = 0
+    if opts.bar {
+        if total > 0 {
+            append_bar(out, done, total, opts.bar_columns, opts.chars)
+        } else {
+            append_bar_unknown(out, elapsed / 100, opts.bar_columns, opts.chars)
+        }
+        pieces += 1
+    }
+    if opts.percent {
+        if pieces > 0 {
+            push(out, ' ')
+        }
+        append_percent(out, done, total)
+        pieces += 1
+    }
+    if opts.count {
+        if pieces > 0 {
+            push(out, ' ')
+        }
+        append_progress_count(out, done, total, opts.as_bytes)
+        pieces += 1
+    }
+    if opts.rate {
+        if pieces > 0 {
+            push(out, ' ')
+        }
+        append_rate(out, done, elapsed, opts.as_bytes)
+        pieces += 1
+    }
+    if opts.eta {
+        if pieces > 0 {
+            push(out, ' ')
+        }
+        append_eta(out, done, total, elapsed)
+        pieces += 1
+    }
+    if opts.elapsed {
+        if pieces > 0 {
+            push(out, ' ')
+        }
+        append_clock(out, elapsed)
+    }
+    return true
+}
+
+/// Append a carriage return and `ESC[2K`: go to the start of the line and
+/// erase it. Write this before each new frame of a progress line.
+pub fn append_clear_line(out: &mut bytes) {
+    append_str(out, "\r\x1b[2K")
+}
+
+/// Append `ESC[J`: erase from the cursor to the end of the screen. After
+/// `append_cursor_up` it clears a block of several lines for redrawing.
+pub fn append_clear_below(out: &mut bytes) {
+    append_str(out, "\x1b[J")
+}
+
+/// Append `ESC[<lines>A`: move the cursor up `lines` lines (clamped to 65535).
+/// Appends nothing when `lines` is 0 or less.
+pub fn append_cursor_up(out: &mut bytes, lines: i32) {
+    if lines <= 0 {
+        return
+    }
+    append_str(out, "\x1b[")
+    append_i64_decimal(out, clamp_i32(lines, 1, 65535) as i64)
+    push(out, 'A')
+}
+
+/// Append `ESC[<lines>B`: move the cursor down `lines` lines (clamped to
+/// 65535). Appends nothing when `lines` is 0 or less.
+pub fn append_cursor_down(out: &mut bytes, lines: i32) {
+    if lines <= 0 {
+        return
+    }
+    append_str(out, "\x1b[")
+    append_i64_decimal(out, clamp_i32(lines, 1, 65535) as i64)
+    push(out, 'B')
+}
+
+/// Append `ESC[?25l`: hide the cursor. Show it again with `append_show_cursor`
+/// before the program ends, on every way out.
+pub fn append_hide_cursor(out: &mut bytes) {
+    append_str(out, "\x1b[?25l")
+}
+
+/// Append `ESC[?25h`: show the cursor.
+pub fn append_show_cursor(out: &mut bytes) {
+    append_str(out, "\x1b[?25h")
+}
+
+// ---------------------------------------------------------------------------
+// Trees, key-value lists, rules and boxes
+// ---------------------------------------------------------------------------
+
+// Append the guides for the ancestors `lasts[0..count]`: a vertical line
+// under an ancestor that has more siblings, blanks under one that was
+// the last.
+fn tree_guides(out: &mut bytes, lasts: &[bool], count: i32, ascii: bool) {
+    for k in 0..count {
+        if lasts[k] {
+            append_str(out, "    ")
+        } else if ascii {
+            append_str(out, "|   ")
+        } else {
+            append_str(out, "│   ")
+        }
+    }
+}
+
+/// Append the indent guides that go in front of one line of a tree. `lasts`
+/// has one entry per level, from the outermost ancestor to the node itself:
+/// whether that node is the last of its siblings. Every entry but the final
+/// one gives `│   ` (or four spaces when it is the last); the final one gives
+/// the branch, `├── ` or `└── `. With `ascii` the pieces are `|   `, `|-- `
+/// and `` `-- ``. An empty `lasts` (a root) appends nothing. Each level is 4
+/// columns.
+pub fn append_tree_prefix(out: &mut bytes, lasts: &[bool], ascii: bool) {
+    let depth = len(lasts)
+    if depth == 0 {
+        return
+    }
+    tree_guides(out, lasts, depth - 1, ascii)
+    if lasts[depth - 1] {
+        if ascii {
+            append_str(out, "`-- ")
+        } else {
+            append_str(out, "└── ")
+        }
+    } else if ascii {
+        append_str(out, "|-- ")
+    } else {
+        append_str(out, "├── ")
+    }
+}
+
+/// Append a tree, one line (and line feed) per node. The nodes are given in
+/// the order they are printed: `depths[i]` is how deep node `i` is (0 for a
+/// root) and `labels[i]` its text; the shorter of the two sequences decides
+/// how many nodes there are. A node's children are the nodes after it that are
+/// one level deeper, up to the next node that is not deeper. A depth more than
+/// one below the node before it is treated as one below it, and a negative
+/// depth (and the first node's) as 0. Roots are printed at the margin; every
+/// other node gets `append_tree_prefix`. A label of several lines continues
+/// under itself with the guides carried down. Returns `false`, appending
+/// nothing, only if the result would not fit (see `max_output`). Linear time
+/// apart from the guides, which take 4 columns per level per line.
+pub fn tree(depths: &[i32], labels: &[bytes], ascii: bool, out: &mut bytes) -> bool {
+    let start = len(out)
+    var n = len(depths)
+    if len(labels) < n {
+        n = len(labels)
+    }
+    // Normalised depths.
+    var levels: [i32] = seq_new()
+    var prev = -1
+    for i in 0..n {
+        let d = clamp_i32(depths[i], 0, prev + 1)
+        push(levels, d)
+        prev = d
+    }
+    // Whether each node is the last of its siblings, found from the end:
+    // `later[d]` says a node at depth `d` under the same parent follows.
+    var last: [bool] = seq_new()
+    for i in 0..n {
+        push(last, true)
+    }
+    var later: [bool] = seq_new()
+    var i = n - 1
+    while i >= 0 {
+        let d = levels[i]
+        while len(later) <= d {
+            push(later, false)
+        }
+        last[i] = !later[d]
+        later[d] = true
+        while len(later) > d + 1 {
+            pop(later)
+        }
+        i -= 1
+    }
+    // `path[k]` is whether the ancestor (or the node itself) at depth
+    // `k + 1` is a last child.
+    var path: [bool] = seq_new()
+    for k in 0..n {
+        let d = levels[k]
+        while len(path) >= d && len(path) > 0 {
+            pop(path)
+        }
+        if d > 0 {
+            push(path, last[k])
+        }
+        let label = &labels[k]
+        let m = len(label)
+        var at = 0
+        var first = true
+        while true {
+            let ext = line_extent(label, at)
+            if !fits(out, 6 * (d as i64) + ((ext.end - at) as i64) + 1) {
+                rollback(out, start)
+                return false
+            }
+            if first {
+                append_tree_prefix(out, &path, ascii)
+            } else {
+                tree_guides(out, &path, d, ascii)
+            }
+            append_byte_slice(out, label[at:ext.end])
+            push(out, '\n')
+            first = false
+            if ext.end >= m {
+                break
+            }
+            at = ext.end + 1
+        }
+    }
+    return true
+}
+
+/// Append a list of keys and values, one entry per line (each ending in a line
+/// feed): the key padded on the right to the widest key by display width, then
+/// `separator` (for example `": "` or two spaces), then the value. A value of
+/// several lines continues under itself. When `max_columns` is above 0 each
+/// value is wrapped (as `wrap` does) to the columns left after the keys and
+/// the separator, or to one column when none are left. Keys are taken as
+/// single lines. If the two sequences differ in length, the missing keys or
+/// values are empty. Returns `false`, appending nothing, only if the result
+/// would not fit (see `max_output`).
+pub fn key_values(keys: &[bytes], values: &[bytes], separator: &[u8], max_columns: i32, out: &mut bytes) -> bool {
+    let start = len(out)
+    var n = len(keys)
+    if len(values) > n {
+        n = len(values)
+    }
+    var key_cols = 0
+    for i in 0..len(keys) {
+        let w = clamp_i32(width(&keys[i]), 0, 65535)
+        if w > key_cols {
+            key_cols = w
+        }
+    }
+    let lead = (key_cols as i64) + (clamp_i32(width(separator), 0, 65535) as i64)
+    var room: i64 = 0
+    if max_columns > 0 {
+        room = (clamp_i32(max_columns, 0, 65535) as i64) - lead
+        if room < 1 {
+            room = 1
+        }
+    }
+    let empty: bytes = seq_new()
+    for i in 0..n {
+        var value: bytes = seq_new()
+        if i < len(values) {
+            var ok = true
+            if room > 0 {
+                ok = wrap(&values[i], wrap_options(room as i32), &mut value)
+            } else {
+                ok = truncate(&values[i], 65535, &empty, &mut value)
+            }
+            if !ok {
+                rollback(out, start)
+                return false
+            }
+        }
+        var key_len: i64 = 0
+        if i < len(keys) {
+            let key = &keys[i]
+            key_len = len(key) as i64
+        }
+        if !fits(out, lead + key_len + (len(separator) as i64)) {
+            rollback(out, start)
+            return false
+        }
+        if i < len(keys) {
+            pad_line(&keys[i], key_cols as i64, 0, out)
+        } else {
+            spaces(out, key_cols as i64)
+        }
+        append_bytes(out, separator)
+        let m = len(value)
+        var at = 0
+        while true {
+            let ext = line_extent(&value, at)
+            if !fits(out, lead + ((ext.end - at) as i64) + 1) {
+                rollback(out, start)
+                return false
+            }
+            if at > 0 {
+                spaces(out, lead)
+            }
+            append_byte_slice(out, value[at:ext.end])
+            push(out, '\n')
+            if ext.end >= m {
+                break
+            }
+            at = ext.end + 1
+        }
+    }
+    return true
+}
+
+/// Append a horizontal rule exactly `columns` columns wide (no line feed),
+/// made of `─`, or `-` with `ascii`. With a non-empty `title` the rule starts
+/// with two rule characters and a space, then the title and a space, then rule
+/// characters to the end: `── Title ──────`. Only the first line of a title is
+/// used. A title too wide for that is cut with `truncate` (ending in `…`, or
+/// `...` with `ascii`); below 6 columns the title is left out. Returns
+/// `false`, appending nothing, only if the result would not fit (see
+/// `max_output`).
+pub fn append_rule(out: &mut bytes, columns: i32, title: &[u8], ascii: bool) -> bool {
+    let cols = clamp_i32(columns, 0, 65535)
+    var shown: bytes = seq_new()
+    if len(title) > 0 && cols >= 6 {
+        var dots: bytes = seq_new()
+        if ascii {
+            append_str(&mut dots, "...")
+        } else {
+            append_str(&mut dots, "…")
+        }
+        var one_line: bytes = seq_new()
+        let ext = line_extent(title, 0)
+        append_byte_slice(&mut one_line, title[0:ext.end])
+        if !truncate(&one_line, cols - 5, &dots, &mut shown) {
+            return false
+        }
+    }
+    if !fits(out, 3 * (cols as i64) + (len(shown) as i64)) {
+        return false
+    }
+    var line = "─"
+    if ascii {
+        line = "-"
+    }
+    if len(shown) == 0 {
+        repeat_str(out, &line, cols as i64)
+        return true
+    }
+    repeat_str(out, &line, 2)
+    push(out, ' ')
+    append_bytes(out, &shown)
+    push(out, ' ')
+    repeat_str(out, &line, (cols as i64) - 4 - (width(&shown) as i64))
+    return true
+}
+
+/// Append `text` in a box, one line feed after every line. With `max_columns`
+/// above 0 the box is at most that wide: the text is wrapped (as `wrap` does)
+/// to `max_columns - 4` columns, or to one column when that is less. With 0 or
+/// less the lines are kept as they are. The box is as wide as its widest line
+/// plus a space and a border on each side; shorter lines are padded. The
+/// border is `┌─┐│└┘`, or `+-|` with `ascii`. Empty text gives an empty box of
+/// one line. Returns `false`, appending nothing, only if the result would not
+/// fit (see `max_output`).
+pub fn boxed(text: &[u8], max_columns: i32, ascii: bool, out: &mut bytes) -> bool {
+    let start = len(out)
+    var body: bytes = seq_new()
+    var ok = true
+    if max_columns > 0 {
+        ok = wrap(text, wrap_options(clamp_i32(max_columns, 0, 65535) - 4), &mut body)
+    } else {
+        let empty: bytes = seq_new()
+        ok = truncate(text, 65535, &empty, &mut body)
+    }
+    if !ok {
+        return false
+    }
+    let inner = clamp_i32(width(&body), 0, 65535) as i64
+    var side = "│"
+    var line = "─"
+    if ascii {
+        side = "|"
+        line = "-"
+    }
+    if !fits(out, 3 * (inner + 8)) {
+        return false
+    }
+    if ascii {
+        push(out, '+')
+    } else {
+        append_str(out, "┌")
+    }
+    repeat_str(out, &line, inner + 2)
+    if ascii {
+        append_str(out, "+\n")
+    } else {
+        append_str(out, "┐\n")
+    }
+    let m = len(body)
+    var at = 0
+    while true {
+        let ext = line_extent(&body, at)
+        if !fits(out, inner + 16 + ((ext.end - at) as i64)) {
+            rollback(out, start)
+            return false
+        }
+        append_str(out, &side)
+        push(out, ' ')
+        pad_line(body[at:ext.end], inner, 0, out)
+        push(out, ' ')
+        append_str(out, &side)
+        push(out, '\n')
+        if ext.end >= m {
+            break
+        }
+        at = ext.end + 1
+    }
+    if !fits(out, 3 * (inner + 8)) {
+        rollback(out, start)
+        return false
+    }
+    if ascii {
+        push(out, '+')
+    } else {
+        append_str(out, "└")
+    }
+    repeat_str(out, &line, inner + 2)
+    if ascii {
+        append_str(out, "+\n")
+    } else {
+        append_str(out, "┘\n")
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Conveniences that look at the process and its terminal
+//
+// Everything above is pure. The three functions below are the only ones
+// that touch the outside: they use the built-in `fs` and `term` modules.
+// ---------------------------------------------------------------------------
+
+// Whether `block` (entries `NAME=value`, each ended by a NUL byte) has
+// `name`; its value is appended to `value`.
+fn env_lookup(block: &[u8], name: &str, value: &mut bytes) -> bool {
+    let n = len(block)
+    let k = len(name)
+    var i = 0
+    while i < n {
+        var e = i
+        while e < n && block[e] != 0 {
+            e += 1
+        }
+        if e - i > k && block[i + k] == '=' && std::bytes_eq_str(block[i:i + k], name) {
+            append_byte_slice(value, block[i + k + 1:e])
+            return true
+        }
+        i = e + 1
+    }
+    return false
+}
+
+fn env_is_set(block: &[u8], name: &str) -> bool {
+    var value: bytes = seq_new()
+    if !env_lookup(block, name, &mut value) {
+        return false
+    }
+    return len(value) > 0 && !std::bytes_eq_str(&value, "0")
+}
+
+/// Whether a program should use colour, by the usual conventions, given its
+/// environment and whether its output is a terminal. `environ` is the
+/// environment as the kernel keeps it: entries `NAME=value`, each ended by a
+/// NUL byte. In order:
+///   - `NO_COLOR` set to anything but the empty string: no
+///     (https://no-color.org);
+///   - `FORCE_COLOR` or `CLICOLOR_FORCE` set to anything but the empty string
+///     or `0`: yes;
+///   - `TERM` set to `dumb`: no;
+///   - otherwise: `is_terminal`.
+/// This function is pure; `detect_color` gathers the two inputs.
+pub fn color_allowed(environ: &[u8], is_terminal: bool) -> bool {
+    var value: bytes = seq_new()
+    if env_lookup(environ, "NO_COLOR", &mut value) {
+        if len(value) > 0 {
+            return false
+        }
+    }
+    if env_is_set(environ, "FORCE_COLOR") || env_is_set(environ, "CLICOLOR_FORCE") {
+        return true
+    }
+    var term_name: bytes = seq_new()
+    if env_lookup(environ, "TERM", &mut term_name) {
+        if std::bytes_eq_str(&term_name, "dumb") {
+            return false
+        }
+    }
+    return is_terminal
+}
+
+/// Whether to use colour on file descriptor `fd` (1 for standard output, 2 for
+/// standard error): `color_allowed` applied to this process. Cave has no
+/// function for environment variables, so the environment is read from
+/// `/proc/self/environ`, which exists on Linux and holds the environment the
+/// process started with; where it cannot be read, only the terminal test
+/// (`fs::is_terminal`) decides. A program with a `--color` option should let
+/// that option win.
+pub fn detect_color(fd: i32) -> bool {
+    let is_terminal = fs::is_terminal(fd) == 1
+    match fs::read_all("/proc/self/environ") {
+        Ok(block) => {
+            return color_allowed(&block, is_terminal)
+        }
+        Err(e) => {
+            return is_terminal
+        }
+    }
+}
+
+/// The width of the terminal on standard output in columns, from
+/// `term::size()`, or `fallback` when standard output is not a terminal or
+/// reports no width. Programs usually pass 80.
+pub fn terminal_columns(fallback: i32) -> i32 {
+    let packed = term::size()
+    if packed < 0 {
+        return fallback
+    }
+    let cols = (packed % 65536) as i32
+    if cols <= 0 {
+        return fallback
+    }
+    return cols
+}
+
+// ---------------------------------------------------------------------------
+// Width tables (Unicode 16.0)
+//
+// Generated from the Unicode Character Database: `zero_table` holds the
+// code points from U+0300 up that take no column (see `codepoint_width`),
+// `wide_table` those that take two (East_Asian_Width W or F, less the
+// zero-width ones). Each table is a sorted list of ranges, cut into
+// pieces of 24 so that a lookup reads one short piece. In a piece, a line
+//     if c <= HI { return c >= LO }
+// answers for every code point up to HI that the lines above let through.
+// ---------------------------------------------------------------------------
+
+fn zero_table(c: i32) -> bool {
+    if c <= 2093 { return zero_table_0(c) }
+    if c <= 2677 { return zero_table_1(c) }
+    if c <= 3158 { return zero_table_2(c) }
+    if c <= 3893 { return zero_table_3(c) }
+    if c <= 5971 { return zero_table_4(c) }
+    if c <= 6915 { return zero_table_5(c) }
+    if c <= 8238 { return zero_table_6(c) }
+    if c <= 43443 { return zero_table_7(c) }
+    if c <= 65071 { return zero_table_8(c) }
+    if c <= 69818 { return zero_table_9(c) }
+    if c <= 70608 { return zero_table_10(c) }
+    if c <= 71461 { return zero_table_11(c) }
+    if c <= 72886 { return zero_table_12(c) }
+    if c <= 113822 { return zero_table_13(c) }
+    if c <= 124143 { return zero_table_14(c) }
+    if c <= 917999 { return zero_table_15(c) }
+    return false
+}
+
+fn zero_table_0(c: i32) -> bool {
+    if c <= 879 { return c >= 768 }         // 0300..036F
+    if c <= 1161 { return c >= 1155 }       // 0483..0489
+    if c <= 1469 { return c >= 1425 }       // 0591..05BD
+    if c <= 1471 { return c >= 1471 }       // 05BF..05BF
+    if c <= 1474 { return c >= 1473 }       // 05C1..05C2
+    if c <= 1477 { return c >= 1476 }       // 05C4..05C5
+    if c <= 1479 { return c >= 1479 }       // 05C7..05C7
+    if c <= 1562 { return c >= 1552 }       // 0610..061A
+    if c <= 1564 { return c >= 1564 }       // 061C..061C
+    if c <= 1631 { return c >= 1611 }       // 064B..065F
+    if c <= 1648 { return c >= 1648 }       // 0670..0670
+    if c <= 1756 { return c >= 1750 }       // 06D6..06DC
+    if c <= 1764 { return c >= 1759 }       // 06DF..06E4
+    if c <= 1768 { return c >= 1767 }       // 06E7..06E8
+    if c <= 1773 { return c >= 1770 }       // 06EA..06ED
+    if c <= 1809 { return c >= 1809 }       // 0711..0711
+    if c <= 1866 { return c >= 1840 }       // 0730..074A
+    if c <= 1968 { return c >= 1958 }       // 07A6..07B0
+    if c <= 2035 { return c >= 2027 }       // 07EB..07F3
+    if c <= 2045 { return c >= 2045 }       // 07FD..07FD
+    if c <= 2073 { return c >= 2070 }       // 0816..0819
+    if c <= 2083 { return c >= 2075 }       // 081B..0823
+    if c <= 2087 { return c >= 2085 }       // 0825..0827
+    return c >= 2089                        // 0829..082D
+}
+
+fn zero_table_1(c: i32) -> bool {
+    if c <= 2139 { return c >= 2137 }       // 0859..085B
+    if c <= 2207 { return c >= 2199 }       // 0897..089F
+    if c <= 2273 { return c >= 2250 }       // 08CA..08E1
+    if c <= 2306 { return c >= 2275 }       // 08E3..0902
+    if c <= 2362 { return c >= 2362 }       // 093A..093A
+    if c <= 2364 { return c >= 2364 }       // 093C..093C
+    if c <= 2376 { return c >= 2369 }       // 0941..0948
+    if c <= 2381 { return c >= 2381 }       // 094D..094D
+    if c <= 2391 { return c >= 2385 }       // 0951..0957
+    if c <= 2403 { return c >= 2402 }       // 0962..0963
+    if c <= 2433 { return c >= 2433 }       // 0981..0981
+    if c <= 2492 { return c >= 2492 }       // 09BC..09BC
+    if c <= 2500 { return c >= 2497 }       // 09C1..09C4
+    if c <= 2509 { return c >= 2509 }       // 09CD..09CD
+    if c <= 2531 { return c >= 2530 }       // 09E2..09E3
+    if c <= 2558 { return c >= 2558 }       // 09FE..09FE
+    if c <= 2562 { return c >= 2561 }       // 0A01..0A02
+    if c <= 2620 { return c >= 2620 }       // 0A3C..0A3C
+    if c <= 2626 { return c >= 2625 }       // 0A41..0A42
+    if c <= 2632 { return c >= 2631 }       // 0A47..0A48
+    if c <= 2637 { return c >= 2635 }       // 0A4B..0A4D
+    if c <= 2641 { return c >= 2641 }       // 0A51..0A51
+    if c <= 2673 { return c >= 2672 }       // 0A70..0A71
+    return c >= 2677                        // 0A75..0A75
+}
+
+fn zero_table_2(c: i32) -> bool {
+    if c <= 2690 { return c >= 2689 }       // 0A81..0A82
+    if c <= 2748 { return c >= 2748 }       // 0ABC..0ABC
+    if c <= 2757 { return c >= 2753 }       // 0AC1..0AC5
+    if c <= 2760 { return c >= 2759 }       // 0AC7..0AC8
+    if c <= 2765 { return c >= 2765 }       // 0ACD..0ACD
+    if c <= 2787 { return c >= 2786 }       // 0AE2..0AE3
+    if c <= 2815 { return c >= 2810 }       // 0AFA..0AFF
+    if c <= 2817 { return c >= 2817 }       // 0B01..0B01
+    if c <= 2876 { return c >= 2876 }       // 0B3C..0B3C
+    if c <= 2879 { return c >= 2879 }       // 0B3F..0B3F
+    if c <= 2884 { return c >= 2881 }       // 0B41..0B44
+    if c <= 2893 { return c >= 2893 }       // 0B4D..0B4D
+    if c <= 2902 { return c >= 2901 }       // 0B55..0B56
+    if c <= 2915 { return c >= 2914 }       // 0B62..0B63
+    if c <= 2946 { return c >= 2946 }       // 0B82..0B82
+    if c <= 3008 { return c >= 3008 }       // 0BC0..0BC0
+    if c <= 3021 { return c >= 3021 }       // 0BCD..0BCD
+    if c <= 3072 { return c >= 3072 }       // 0C00..0C00
+    if c <= 3076 { return c >= 3076 }       // 0C04..0C04
+    if c <= 3132 { return c >= 3132 }       // 0C3C..0C3C
+    if c <= 3136 { return c >= 3134 }       // 0C3E..0C40
+    if c <= 3144 { return c >= 3142 }       // 0C46..0C48
+    if c <= 3149 { return c >= 3146 }       // 0C4A..0C4D
+    return c >= 3157                        // 0C55..0C56
+}
+
+fn zero_table_3(c: i32) -> bool {
+    if c <= 3171 { return c >= 3170 }       // 0C62..0C63
+    if c <= 3201 { return c >= 3201 }       // 0C81..0C81
+    if c <= 3260 { return c >= 3260 }       // 0CBC..0CBC
+    if c <= 3263 { return c >= 3263 }       // 0CBF..0CBF
+    if c <= 3270 { return c >= 3270 }       // 0CC6..0CC6
+    if c <= 3277 { return c >= 3276 }       // 0CCC..0CCD
+    if c <= 3299 { return c >= 3298 }       // 0CE2..0CE3
+    if c <= 3329 { return c >= 3328 }       // 0D00..0D01
+    if c <= 3388 { return c >= 3387 }       // 0D3B..0D3C
+    if c <= 3396 { return c >= 3393 }       // 0D41..0D44
+    if c <= 3405 { return c >= 3405 }       // 0D4D..0D4D
+    if c <= 3427 { return c >= 3426 }       // 0D62..0D63
+    if c <= 3457 { return c >= 3457 }       // 0D81..0D81
+    if c <= 3530 { return c >= 3530 }       // 0DCA..0DCA
+    if c <= 3540 { return c >= 3538 }       // 0DD2..0DD4
+    if c <= 3542 { return c >= 3542 }       // 0DD6..0DD6
+    if c <= 3633 { return c >= 3633 }       // 0E31..0E31
+    if c <= 3642 { return c >= 3636 }       // 0E34..0E3A
+    if c <= 3662 { return c >= 3655 }       // 0E47..0E4E
+    if c <= 3761 { return c >= 3761 }       // 0EB1..0EB1
+    if c <= 3772 { return c >= 3764 }       // 0EB4..0EBC
+    if c <= 3790 { return c >= 3784 }       // 0EC8..0ECE
+    if c <= 3865 { return c >= 3864 }       // 0F18..0F19
+    return c >= 3893                        // 0F35..0F35
+}
+
+fn zero_table_4(c: i32) -> bool {
+    if c <= 3895 { return c >= 3895 }       // 0F37..0F37
+    if c <= 3897 { return c >= 3897 }       // 0F39..0F39
+    if c <= 3966 { return c >= 3953 }       // 0F71..0F7E
+    if c <= 3972 { return c >= 3968 }       // 0F80..0F84
+    if c <= 3975 { return c >= 3974 }       // 0F86..0F87
+    if c <= 3991 { return c >= 3981 }       // 0F8D..0F97
+    if c <= 4028 { return c >= 3993 }       // 0F99..0FBC
+    if c <= 4038 { return c >= 4038 }       // 0FC6..0FC6
+    if c <= 4144 { return c >= 4141 }       // 102D..1030
+    if c <= 4151 { return c >= 4146 }       // 1032..1037
+    if c <= 4154 { return c >= 4153 }       // 1039..103A
+    if c <= 4158 { return c >= 4157 }       // 103D..103E
+    if c <= 4185 { return c >= 4184 }       // 1058..1059
+    if c <= 4192 { return c >= 4190 }       // 105E..1060
+    if c <= 4212 { return c >= 4209 }       // 1071..1074
+    if c <= 4226 { return c >= 4226 }       // 1082..1082
+    if c <= 4230 { return c >= 4229 }       // 1085..1086
+    if c <= 4237 { return c >= 4237 }       // 108D..108D
+    if c <= 4253 { return c >= 4253 }       // 109D..109D
+    if c <= 4607 { return c >= 4448 }       // 1160..11FF
+    if c <= 4959 { return c >= 4957 }       // 135D..135F
+    if c <= 5908 { return c >= 5906 }       // 1712..1714
+    if c <= 5939 { return c >= 5938 }       // 1732..1733
+    return c >= 5970                        // 1752..1753
+}
+
+fn zero_table_5(c: i32) -> bool {
+    if c <= 6003 { return c >= 6002 }       // 1772..1773
+    if c <= 6069 { return c >= 6068 }       // 17B4..17B5
+    if c <= 6077 { return c >= 6071 }       // 17B7..17BD
+    if c <= 6086 { return c >= 6086 }       // 17C6..17C6
+    if c <= 6099 { return c >= 6089 }       // 17C9..17D3
+    if c <= 6109 { return c >= 6109 }       // 17DD..17DD
+    if c <= 6159 { return c >= 6155 }       // 180B..180F
+    if c <= 6278 { return c >= 6277 }       // 1885..1886
+    if c <= 6313 { return c >= 6313 }       // 18A9..18A9
+    if c <= 6434 { return c >= 6432 }       // 1920..1922
+    if c <= 6440 { return c >= 6439 }       // 1927..1928
+    if c <= 6450 { return c >= 6450 }       // 1932..1932
+    if c <= 6459 { return c >= 6457 }       // 1939..193B
+    if c <= 6680 { return c >= 6679 }       // 1A17..1A18
+    if c <= 6683 { return c >= 6683 }       // 1A1B..1A1B
+    if c <= 6742 { return c >= 6742 }       // 1A56..1A56
+    if c <= 6750 { return c >= 6744 }       // 1A58..1A5E
+    if c <= 6752 { return c >= 6752 }       // 1A60..1A60
+    if c <= 6754 { return c >= 6754 }       // 1A62..1A62
+    if c <= 6764 { return c >= 6757 }       // 1A65..1A6C
+    if c <= 6780 { return c >= 6771 }       // 1A73..1A7C
+    if c <= 6783 { return c >= 6783 }       // 1A7F..1A7F
+    if c <= 6862 { return c >= 6832 }       // 1AB0..1ACE
+    return c >= 6912                        // 1B00..1B03
+}
+
+fn zero_table_6(c: i32) -> bool {
+    if c <= 6964 { return c >= 6964 }       // 1B34..1B34
+    if c <= 6970 { return c >= 6966 }       // 1B36..1B3A
+    if c <= 6972 { return c >= 6972 }       // 1B3C..1B3C
+    if c <= 6978 { return c >= 6978 }       // 1B42..1B42
+    if c <= 7027 { return c >= 7019 }       // 1B6B..1B73
+    if c <= 7041 { return c >= 7040 }       // 1B80..1B81
+    if c <= 7077 { return c >= 7074 }       // 1BA2..1BA5
+    if c <= 7081 { return c >= 7080 }       // 1BA8..1BA9
+    if c <= 7085 { return c >= 7083 }       // 1BAB..1BAD
+    if c <= 7142 { return c >= 7142 }       // 1BE6..1BE6
+    if c <= 7145 { return c >= 7144 }       // 1BE8..1BE9
+    if c <= 7149 { return c >= 7149 }       // 1BED..1BED
+    if c <= 7153 { return c >= 7151 }       // 1BEF..1BF1
+    if c <= 7219 { return c >= 7212 }       // 1C2C..1C33
+    if c <= 7223 { return c >= 7222 }       // 1C36..1C37
+    if c <= 7378 { return c >= 7376 }       // 1CD0..1CD2
+    if c <= 7392 { return c >= 7380 }       // 1CD4..1CE0
+    if c <= 7400 { return c >= 7394 }       // 1CE2..1CE8
+    if c <= 7405 { return c >= 7405 }       // 1CED..1CED
+    if c <= 7412 { return c >= 7412 }       // 1CF4..1CF4
+    if c <= 7417 { return c >= 7416 }       // 1CF8..1CF9
+    if c <= 7679 { return c >= 7616 }       // 1DC0..1DFF
+    if c <= 8207 { return c >= 8203 }       // 200B..200F
+    return c >= 8232                        // 2028..202E
+}
+
+fn zero_table_7(c: i32) -> bool {
+    if c <= 8292 { return c >= 8288 }       // 2060..2064
+    if c <= 8303 { return c >= 8294 }       // 2066..206F
+    if c <= 8432 { return c >= 8400 }       // 20D0..20F0
+    if c <= 11505 { return c >= 11503 }     // 2CEF..2CF1
+    if c <= 11647 { return c >= 11647 }     // 2D7F..2D7F
+    if c <= 11775 { return c >= 11744 }     // 2DE0..2DFF
+    if c <= 12333 { return c >= 12330 }     // 302A..302D
+    if c <= 12442 { return c >= 12441 }     // 3099..309A
+    if c <= 42610 { return c >= 42607 }     // A66F..A672
+    if c <= 42621 { return c >= 42612 }     // A674..A67D
+    if c <= 42655 { return c >= 42654 }     // A69E..A69F
+    if c <= 42737 { return c >= 42736 }     // A6F0..A6F1
+    if c <= 43010 { return c >= 43010 }     // A802..A802
+    if c <= 43014 { return c >= 43014 }     // A806..A806
+    if c <= 43019 { return c >= 43019 }     // A80B..A80B
+    if c <= 43046 { return c >= 43045 }     // A825..A826
+    if c <= 43052 { return c >= 43052 }     // A82C..A82C
+    if c <= 43205 { return c >= 43204 }     // A8C4..A8C5
+    if c <= 43249 { return c >= 43232 }     // A8E0..A8F1
+    if c <= 43263 { return c >= 43263 }     // A8FF..A8FF
+    if c <= 43309 { return c >= 43302 }     // A926..A92D
+    if c <= 43345 { return c >= 43335 }     // A947..A951
+    if c <= 43394 { return c >= 43392 }     // A980..A982
+    return c >= 43443                       // A9B3..A9B3
+}
+
+fn zero_table_8(c: i32) -> bool {
+    if c <= 43449 { return c >= 43446 }     // A9B6..A9B9
+    if c <= 43453 { return c >= 43452 }     // A9BC..A9BD
+    if c <= 43493 { return c >= 43493 }     // A9E5..A9E5
+    if c <= 43566 { return c >= 43561 }     // AA29..AA2E
+    if c <= 43570 { return c >= 43569 }     // AA31..AA32
+    if c <= 43574 { return c >= 43573 }     // AA35..AA36
+    if c <= 43587 { return c >= 43587 }     // AA43..AA43
+    if c <= 43596 { return c >= 43596 }     // AA4C..AA4C
+    if c <= 43644 { return c >= 43644 }     // AA7C..AA7C
+    if c <= 43696 { return c >= 43696 }     // AAB0..AAB0
+    if c <= 43700 { return c >= 43698 }     // AAB2..AAB4
+    if c <= 43704 { return c >= 43703 }     // AAB7..AAB8
+    if c <= 43711 { return c >= 43710 }     // AABE..AABF
+    if c <= 43713 { return c >= 43713 }     // AAC1..AAC1
+    if c <= 43757 { return c >= 43756 }     // AAEC..AAED
+    if c <= 43766 { return c >= 43766 }     // AAF6..AAF6
+    if c <= 44005 { return c >= 44005 }     // ABE5..ABE5
+    if c <= 44008 { return c >= 44008 }     // ABE8..ABE8
+    if c <= 44013 { return c >= 44013 }     // ABED..ABED
+    if c <= 55238 { return c >= 55216 }     // D7B0..D7C6
+    if c <= 55291 { return c >= 55243 }     // D7CB..D7FB
+    if c <= 64286 { return c >= 64286 }     // FB1E..FB1E
+    if c <= 65039 { return c >= 65024 }     // FE00..FE0F
+    return c >= 65056                       // FE20..FE2F
+}
+
+fn zero_table_9(c: i32) -> bool {
+    if c <= 65279 { return c >= 65279 }     // FEFF..FEFF
+    if c <= 65531 { return c >= 65529 }     // FFF9..FFFB
+    if c <= 66045 { return c >= 66045 }     // 101FD..101FD
+    if c <= 66272 { return c >= 66272 }     // 102E0..102E0
+    if c <= 66426 { return c >= 66422 }     // 10376..1037A
+    if c <= 68099 { return c >= 68097 }     // 10A01..10A03
+    if c <= 68102 { return c >= 68101 }     // 10A05..10A06
+    if c <= 68111 { return c >= 68108 }     // 10A0C..10A0F
+    if c <= 68154 { return c >= 68152 }     // 10A38..10A3A
+    if c <= 68159 { return c >= 68159 }     // 10A3F..10A3F
+    if c <= 68326 { return c >= 68325 }     // 10AE5..10AE6
+    if c <= 68903 { return c >= 68900 }     // 10D24..10D27
+    if c <= 68973 { return c >= 68969 }     // 10D69..10D6D
+    if c <= 69292 { return c >= 69291 }     // 10EAB..10EAC
+    if c <= 69375 { return c >= 69372 }     // 10EFC..10EFF
+    if c <= 69456 { return c >= 69446 }     // 10F46..10F50
+    if c <= 69509 { return c >= 69506 }     // 10F82..10F85
+    if c <= 69633 { return c >= 69633 }     // 11001..11001
+    if c <= 69702 { return c >= 69688 }     // 11038..11046
+    if c <= 69744 { return c >= 69744 }     // 11070..11070
+    if c <= 69748 { return c >= 69747 }     // 11073..11074
+    if c <= 69761 { return c >= 69759 }     // 1107F..11081
+    if c <= 69814 { return c >= 69811 }     // 110B3..110B6
+    return c >= 69817                       // 110B9..110BA
+}
+
+fn zero_table_10(c: i32) -> bool {
+    if c <= 69826 { return c >= 69826 }     // 110C2..110C2
+    if c <= 69890 { return c >= 69888 }     // 11100..11102
+    if c <= 69931 { return c >= 69927 }     // 11127..1112B
+    if c <= 69940 { return c >= 69933 }     // 1112D..11134
+    if c <= 70003 { return c >= 70003 }     // 11173..11173
+    if c <= 70017 { return c >= 70016 }     // 11180..11181
+    if c <= 70078 { return c >= 70070 }     // 111B6..111BE
+    if c <= 70092 { return c >= 70089 }     // 111C9..111CC
+    if c <= 70095 { return c >= 70095 }     // 111CF..111CF
+    if c <= 70193 { return c >= 70191 }     // 1122F..11231
+    if c <= 70196 { return c >= 70196 }     // 11234..11234
+    if c <= 70199 { return c >= 70198 }     // 11236..11237
+    if c <= 70206 { return c >= 70206 }     // 1123E..1123E
+    if c <= 70209 { return c >= 70209 }     // 11241..11241
+    if c <= 70367 { return c >= 70367 }     // 112DF..112DF
+    if c <= 70378 { return c >= 70371 }     // 112E3..112EA
+    if c <= 70401 { return c >= 70400 }     // 11300..11301
+    if c <= 70460 { return c >= 70459 }     // 1133B..1133C
+    if c <= 70464 { return c >= 70464 }     // 11340..11340
+    if c <= 70508 { return c >= 70502 }     // 11366..1136C
+    if c <= 70516 { return c >= 70512 }     // 11370..11374
+    if c <= 70592 { return c >= 70587 }     // 113BB..113C0
+    if c <= 70606 { return c >= 70606 }     // 113CE..113CE
+    return c >= 70608                       // 113D0..113D0
+}
+
+fn zero_table_11(c: i32) -> bool {
+    if c <= 70610 { return c >= 70610 }     // 113D2..113D2
+    if c <= 70626 { return c >= 70625 }     // 113E1..113E2
+    if c <= 70719 { return c >= 70712 }     // 11438..1143F
+    if c <= 70724 { return c >= 70722 }     // 11442..11444
+    if c <= 70726 { return c >= 70726 }     // 11446..11446
+    if c <= 70750 { return c >= 70750 }     // 1145E..1145E
+    if c <= 70840 { return c >= 70835 }     // 114B3..114B8
+    if c <= 70842 { return c >= 70842 }     // 114BA..114BA
+    if c <= 70848 { return c >= 70847 }     // 114BF..114C0
+    if c <= 70851 { return c >= 70850 }     // 114C2..114C3
+    if c <= 71093 { return c >= 71090 }     // 115B2..115B5
+    if c <= 71101 { return c >= 71100 }     // 115BC..115BD
+    if c <= 71104 { return c >= 71103 }     // 115BF..115C0
+    if c <= 71133 { return c >= 71132 }     // 115DC..115DD
+    if c <= 71226 { return c >= 71219 }     // 11633..1163A
+    if c <= 71229 { return c >= 71229 }     // 1163D..1163D
+    if c <= 71232 { return c >= 71231 }     // 1163F..11640
+    if c <= 71339 { return c >= 71339 }     // 116AB..116AB
+    if c <= 71341 { return c >= 71341 }     // 116AD..116AD
+    if c <= 71349 { return c >= 71344 }     // 116B0..116B5
+    if c <= 71351 { return c >= 71351 }     // 116B7..116B7
+    if c <= 71453 { return c >= 71453 }     // 1171D..1171D
+    if c <= 71455 { return c >= 71455 }     // 1171F..1171F
+    return c >= 71458                       // 11722..11725
+}
+
+fn zero_table_12(c: i32) -> bool {
+    if c <= 71467 { return c >= 71463 }     // 11727..1172B
+    if c <= 71735 { return c >= 71727 }     // 1182F..11837
+    if c <= 71738 { return c >= 71737 }     // 11839..1183A
+    if c <= 71996 { return c >= 71995 }     // 1193B..1193C
+    if c <= 71998 { return c >= 71998 }     // 1193E..1193E
+    if c <= 72003 { return c >= 72003 }     // 11943..11943
+    if c <= 72151 { return c >= 72148 }     // 119D4..119D7
+    if c <= 72155 { return c >= 72154 }     // 119DA..119DB
+    if c <= 72160 { return c >= 72160 }     // 119E0..119E0
+    if c <= 72202 { return c >= 72193 }     // 11A01..11A0A
+    if c <= 72248 { return c >= 72243 }     // 11A33..11A38
+    if c <= 72254 { return c >= 72251 }     // 11A3B..11A3E
+    if c <= 72263 { return c >= 72263 }     // 11A47..11A47
+    if c <= 72278 { return c >= 72273 }     // 11A51..11A56
+    if c <= 72283 { return c >= 72281 }     // 11A59..11A5B
+    if c <= 72342 { return c >= 72330 }     // 11A8A..11A96
+    if c <= 72345 { return c >= 72344 }     // 11A98..11A99
+    if c <= 72758 { return c >= 72752 }     // 11C30..11C36
+    if c <= 72765 { return c >= 72760 }     // 11C38..11C3D
+    if c <= 72767 { return c >= 72767 }     // 11C3F..11C3F
+    if c <= 72871 { return c >= 72850 }     // 11C92..11CA7
+    if c <= 72880 { return c >= 72874 }     // 11CAA..11CB0
+    if c <= 72883 { return c >= 72882 }     // 11CB2..11CB3
+    return c >= 72885                       // 11CB5..11CB6
+}
+
+fn zero_table_13(c: i32) -> bool {
+    if c <= 73014 { return c >= 73009 }     // 11D31..11D36
+    if c <= 73018 { return c >= 73018 }     // 11D3A..11D3A
+    if c <= 73021 { return c >= 73020 }     // 11D3C..11D3D
+    if c <= 73029 { return c >= 73023 }     // 11D3F..11D45
+    if c <= 73031 { return c >= 73031 }     // 11D47..11D47
+    if c <= 73105 { return c >= 73104 }     // 11D90..11D91
+    if c <= 73109 { return c >= 73109 }     // 11D95..11D95
+    if c <= 73111 { return c >= 73111 }     // 11D97..11D97
+    if c <= 73460 { return c >= 73459 }     // 11EF3..11EF4
+    if c <= 73473 { return c >= 73472 }     // 11F00..11F01
+    if c <= 73530 { return c >= 73526 }     // 11F36..11F3A
+    if c <= 73536 { return c >= 73536 }     // 11F40..11F40
+    if c <= 73538 { return c >= 73538 }     // 11F42..11F42
+    if c <= 73562 { return c >= 73562 }     // 11F5A..11F5A
+    if c <= 78912 { return c >= 78896 }     // 13430..13440
+    if c <= 78933 { return c >= 78919 }     // 13447..13455
+    if c <= 90409 { return c >= 90398 }     // 1611E..16129
+    if c <= 90415 { return c >= 90413 }     // 1612D..1612F
+    if c <= 92916 { return c >= 92912 }     // 16AF0..16AF4
+    if c <= 92982 { return c >= 92976 }     // 16B30..16B36
+    if c <= 94031 { return c >= 94031 }     // 16F4F..16F4F
+    if c <= 94098 { return c >= 94095 }     // 16F8F..16F92
+    if c <= 94180 { return c >= 94180 }     // 16FE4..16FE4
+    return c >= 113821                      // 1BC9D..1BC9E
+}
+
+fn zero_table_14(c: i32) -> bool {
+    if c <= 113827 { return c >= 113824 }   // 1BCA0..1BCA3
+    if c <= 118573 { return c >= 118528 }   // 1CF00..1CF2D
+    if c <= 118598 { return c >= 118576 }   // 1CF30..1CF46
+    if c <= 119145 { return c >= 119143 }   // 1D167..1D169
+    if c <= 119170 { return c >= 119155 }   // 1D173..1D182
+    if c <= 119179 { return c >= 119173 }   // 1D185..1D18B
+    if c <= 119213 { return c >= 119210 }   // 1D1AA..1D1AD
+    if c <= 119364 { return c >= 119362 }   // 1D242..1D244
+    if c <= 121398 { return c >= 121344 }   // 1DA00..1DA36
+    if c <= 121452 { return c >= 121403 }   // 1DA3B..1DA6C
+    if c <= 121461 { return c >= 121461 }   // 1DA75..1DA75
+    if c <= 121476 { return c >= 121476 }   // 1DA84..1DA84
+    if c <= 121503 { return c >= 121499 }   // 1DA9B..1DA9F
+    if c <= 121519 { return c >= 121505 }   // 1DAA1..1DAAF
+    if c <= 122886 { return c >= 122880 }   // 1E000..1E006
+    if c <= 122904 { return c >= 122888 }   // 1E008..1E018
+    if c <= 122913 { return c >= 122907 }   // 1E01B..1E021
+    if c <= 122916 { return c >= 122915 }   // 1E023..1E024
+    if c <= 122922 { return c >= 122918 }   // 1E026..1E02A
+    if c <= 123023 { return c >= 123023 }   // 1E08F..1E08F
+    if c <= 123190 { return c >= 123184 }   // 1E130..1E136
+    if c <= 123566 { return c >= 123566 }   // 1E2AE..1E2AE
+    if c <= 123631 { return c >= 123628 }   // 1E2EC..1E2EF
+    return c >= 124140                      // 1E4EC..1E4EF
+}
+
+fn zero_table_15(c: i32) -> bool {
+    if c <= 124399 { return c >= 124398 }   // 1E5EE..1E5EF
+    if c <= 125142 { return c >= 125136 }   // 1E8D0..1E8D6
+    if c <= 125258 { return c >= 125252 }   // 1E944..1E94A
+    if c <= 917505 { return c >= 917505 }   // E0001..E0001
+    if c <= 917631 { return c >= 917536 }   // E0020..E007F
+    return c >= 917760                      // E0100..E01EF
+}
+
+fn wide_table(c: i32) -> bool {
+    if c <= 9981 { return wide_table_0(c) }
+    if c <= 12830 { return wide_table_1(c) }
+    if c <= 110933 { return wide_table_2(c) }
+    if c <= 128252 { return wide_table_3(c) }
+    if c <= 129769 { return wide_table_4(c) }
+    if c <= 262141 { return wide_table_5(c) }
+    return false
+}
+
+fn wide_table_0(c: i32) -> bool {
+    if c <= 4447 { return c >= 4352 }       // 1100..115F
+    if c <= 8987 { return c >= 8986 }       // 231A..231B
+    if c <= 9002 { return c >= 9001 }       // 2329..232A
+    if c <= 9196 { return c >= 9193 }       // 23E9..23EC
+    if c <= 9200 { return c >= 9200 }       // 23F0..23F0
+    if c <= 9203 { return c >= 9203 }       // 23F3..23F3
+    if c <= 9726 { return c >= 9725 }       // 25FD..25FE
+    if c <= 9749 { return c >= 9748 }       // 2614..2615
+    if c <= 9783 { return c >= 9776 }       // 2630..2637
+    if c <= 9811 { return c >= 9800 }       // 2648..2653
+    if c <= 9855 { return c >= 9855 }       // 267F..267F
+    if c <= 9871 { return c >= 9866 }       // 268A..268F
+    if c <= 9875 { return c >= 9875 }       // 2693..2693
+    if c <= 9889 { return c >= 9889 }       // 26A1..26A1
+    if c <= 9899 { return c >= 9898 }       // 26AA..26AB
+    if c <= 9918 { return c >= 9917 }       // 26BD..26BE
+    if c <= 9925 { return c >= 9924 }       // 26C4..26C5
+    if c <= 9934 { return c >= 9934 }       // 26CE..26CE
+    if c <= 9940 { return c >= 9940 }       // 26D4..26D4
+    if c <= 9962 { return c >= 9962 }       // 26EA..26EA
+    if c <= 9971 { return c >= 9970 }       // 26F2..26F3
+    if c <= 9973 { return c >= 9973 }       // 26F5..26F5
+    if c <= 9978 { return c >= 9978 }       // 26FA..26FA
+    return c >= 9981                        // 26FD..26FD
+}
+
+fn wide_table_1(c: i32) -> bool {
+    if c <= 9989 { return c >= 9989 }       // 2705..2705
+    if c <= 9995 { return c >= 9994 }       // 270A..270B
+    if c <= 10024 { return c >= 10024 }     // 2728..2728
+    if c <= 10060 { return c >= 10060 }     // 274C..274C
+    if c <= 10062 { return c >= 10062 }     // 274E..274E
+    if c <= 10069 { return c >= 10067 }     // 2753..2755
+    if c <= 10071 { return c >= 10071 }     // 2757..2757
+    if c <= 10135 { return c >= 10133 }     // 2795..2797
+    if c <= 10160 { return c >= 10160 }     // 27B0..27B0
+    if c <= 10175 { return c >= 10175 }     // 27BF..27BF
+    if c <= 11036 { return c >= 11035 }     // 2B1B..2B1C
+    if c <= 11088 { return c >= 11088 }     // 2B50..2B50
+    if c <= 11093 { return c >= 11093 }     // 2B55..2B55
+    if c <= 11929 { return c >= 11904 }     // 2E80..2E99
+    if c <= 12019 { return c >= 11931 }     // 2E9B..2EF3
+    if c <= 12245 { return c >= 12032 }     // 2F00..2FD5
+    if c <= 12329 { return c >= 12272 }     // 2FF0..3029
+    if c <= 12350 { return c >= 12334 }     // 302E..303E
+    if c <= 12438 { return c >= 12353 }     // 3041..3096
+    if c <= 12543 { return c >= 12443 }     // 309B..30FF
+    if c <= 12591 { return c >= 12549 }     // 3105..312F
+    if c <= 12686 { return c >= 12593 }     // 3131..318E
+    if c <= 12773 { return c >= 12688 }     // 3190..31E5
+    return c >= 12783                       // 31EF..321E
+}
+
+fn wide_table_2(c: i32) -> bool {
+    if c <= 12871 { return c >= 12832 }     // 3220..3247
+    if c <= 42124 { return c >= 12880 }     // 3250..A48C
+    if c <= 42182 { return c >= 42128 }     // A490..A4C6
+    if c <= 43388 { return c >= 43360 }     // A960..A97C
+    if c <= 55203 { return c >= 44032 }     // AC00..D7A3
+    if c <= 64255 { return c >= 63744 }     // F900..FAFF
+    if c <= 65049 { return c >= 65040 }     // FE10..FE19
+    if c <= 65106 { return c >= 65072 }     // FE30..FE52
+    if c <= 65126 { return c >= 65108 }     // FE54..FE66
+    if c <= 65131 { return c >= 65128 }     // FE68..FE6B
+    if c <= 65376 { return c >= 65281 }     // FF01..FF60
+    if c <= 65510 { return c >= 65504 }     // FFE0..FFE6
+    if c <= 94179 { return c >= 94176 }     // 16FE0..16FE3
+    if c <= 94193 { return c >= 94192 }     // 16FF0..16FF1
+    if c <= 100343 { return c >= 94208 }    // 17000..187F7
+    if c <= 101589 { return c >= 100352 }   // 18800..18CD5
+    if c <= 101640 { return c >= 101631 }   // 18CFF..18D08
+    if c <= 110579 { return c >= 110576 }   // 1AFF0..1AFF3
+    if c <= 110587 { return c >= 110581 }   // 1AFF5..1AFFB
+    if c <= 110590 { return c >= 110589 }   // 1AFFD..1AFFE
+    if c <= 110882 { return c >= 110592 }   // 1B000..1B122
+    if c <= 110898 { return c >= 110898 }   // 1B132..1B132
+    if c <= 110930 { return c >= 110928 }   // 1B150..1B152
+    return c >= 110933                      // 1B155..1B155
+}
+
+fn wide_table_3(c: i32) -> bool {
+    if c <= 110951 { return c >= 110948 }   // 1B164..1B167
+    if c <= 111355 { return c >= 110960 }   // 1B170..1B2FB
+    if c <= 119638 { return c >= 119552 }   // 1D300..1D356
+    if c <= 119670 { return c >= 119648 }   // 1D360..1D376
+    if c <= 126980 { return c >= 126980 }   // 1F004..1F004
+    if c <= 127183 { return c >= 127183 }   // 1F0CF..1F0CF
+    if c <= 127374 { return c >= 127374 }   // 1F18E..1F18E
+    if c <= 127386 { return c >= 127377 }   // 1F191..1F19A
+    if c <= 127490 { return c >= 127488 }   // 1F200..1F202
+    if c <= 127547 { return c >= 127504 }   // 1F210..1F23B
+    if c <= 127560 { return c >= 127552 }   // 1F240..1F248
+    if c <= 127569 { return c >= 127568 }   // 1F250..1F251
+    if c <= 127589 { return c >= 127584 }   // 1F260..1F265
+    if c <= 127776 { return c >= 127744 }   // 1F300..1F320
+    if c <= 127797 { return c >= 127789 }   // 1F32D..1F335
+    if c <= 127868 { return c >= 127799 }   // 1F337..1F37C
+    if c <= 127891 { return c >= 127870 }   // 1F37E..1F393
+    if c <= 127946 { return c >= 127904 }   // 1F3A0..1F3CA
+    if c <= 127955 { return c >= 127951 }   // 1F3CF..1F3D3
+    if c <= 127984 { return c >= 127968 }   // 1F3E0..1F3F0
+    if c <= 127988 { return c >= 127988 }   // 1F3F4..1F3F4
+    if c <= 128062 { return c >= 127992 }   // 1F3F8..1F43E
+    if c <= 128064 { return c >= 128064 }   // 1F440..1F440
+    return c >= 128066                      // 1F442..1F4FC
+}
+
+fn wide_table_4(c: i32) -> bool {
+    if c <= 128317 { return c >= 128255 }   // 1F4FF..1F53D
+    if c <= 128334 { return c >= 128331 }   // 1F54B..1F54E
+    if c <= 128359 { return c >= 128336 }   // 1F550..1F567
+    if c <= 128378 { return c >= 128378 }   // 1F57A..1F57A
+    if c <= 128406 { return c >= 128405 }   // 1F595..1F596
+    if c <= 128420 { return c >= 128420 }   // 1F5A4..1F5A4
+    if c <= 128591 { return c >= 128507 }   // 1F5FB..1F64F
+    if c <= 128709 { return c >= 128640 }   // 1F680..1F6C5
+    if c <= 128716 { return c >= 128716 }   // 1F6CC..1F6CC
+    if c <= 128722 { return c >= 128720 }   // 1F6D0..1F6D2
+    if c <= 128727 { return c >= 128725 }   // 1F6D5..1F6D7
+    if c <= 128735 { return c >= 128732 }   // 1F6DC..1F6DF
+    if c <= 128748 { return c >= 128747 }   // 1F6EB..1F6EC
+    if c <= 128764 { return c >= 128756 }   // 1F6F4..1F6FC
+    if c <= 129003 { return c >= 128992 }   // 1F7E0..1F7EB
+    if c <= 129008 { return c >= 129008 }   // 1F7F0..1F7F0
+    if c <= 129338 { return c >= 129292 }   // 1F90C..1F93A
+    if c <= 129349 { return c >= 129340 }   // 1F93C..1F945
+    if c <= 129535 { return c >= 129351 }   // 1F947..1F9FF
+    if c <= 129660 { return c >= 129648 }   // 1FA70..1FA7C
+    if c <= 129673 { return c >= 129664 }   // 1FA80..1FA89
+    if c <= 129734 { return c >= 129679 }   // 1FA8F..1FAC6
+    if c <= 129756 { return c >= 129742 }   // 1FACE..1FADC
+    return c >= 129759                      // 1FADF..1FAE9
+}
+
+fn wide_table_5(c: i32) -> bool {
+    if c <= 129784 { return c >= 129776 }   // 1FAF0..1FAF8
+    if c <= 196605 { return c >= 131072 }   // 20000..2FFFD
+    return c >= 196608                      // 30000..3FFFD
+}
+
